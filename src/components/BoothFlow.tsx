@@ -2,21 +2,18 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   createDemoOrder,
-  getGDriveConfig,
-  saveOrderGDriveLink,
   subscribeDemoState,
-  updateDemoOrder,
 } from '../services/demoStore';
+import { subscribeSingleOrder } from '../services/firestoreService';
 import {
-  createPhotoboothOrder,
-  saveOrderGDriveMeta,
-  subscribeSingleOrder,
-} from '../services/firestoreService';
-import {
-  uploadOrderToGoogleDrive,
-  type GDriveUploadProgress,
-  type GDriveUploadResult,
-} from '../services/googleDriveService';
+  deliverPendingOrder,
+  getPendingOrder,
+  newBoothOrderCode,
+  newBoothOrderId,
+  savePendingOrder,
+  sendOrderWithoutBackup,
+  type PendingOrderRecord,
+} from '../services/pendingOrderQueue';
 import {
   type BoothStep,
   type CapturedPhoto,
@@ -49,6 +46,7 @@ import { FrameStep } from './booth/FrameStep';
 import { PreviewStep } from './booth/PreviewStep';
 import { SessionTimeoutModal } from './booth/SessionTimeoutModal';
 import { WelcomeStep } from './booth/WelcomeStep';
+import { PendingOrdersPanel, usePendingOrderSync } from './booth/PendingOrdersPanel';
 
 interface BoothFlowProps {
   step: BoothStep;
@@ -70,21 +68,9 @@ interface BoothFlowProps {
   onSelectedPackageChange: (pkgName: string | null) => void;
 }
 
-interface BgUploadTracker {
-  id: number;
-  draftOrderId: string;
-  draftOrderCode: string;
-  signature: string;
-  folderId?: string;
-  folderUrl?: string;
-  status: 'uploading' | 'ready' | 'error';
-  result: GDriveUploadResult | null;
-  submittedOrderId: string | null;
-  orderCreatedPromise: Promise<void> | null;
-  folderReadyPromise: Promise<{ folderId: string; folderUrl: string } | null>;
-}
-
 const NORMAL_SOFTWARE_ZOOM = 1.45;
+/** After a failed send, the guest gets this long to retry on-screen before background sync takes over. */
+const ACTIVE_ORDER_GRACE_MS = 3 * 60_000;
 
 interface ZoomCapableTrackCapabilities extends MediaTrackCapabilities {
   zoom?: { min?: number; max?: number; step?: number };
@@ -133,7 +119,7 @@ export function BoothFlow({
   settings,
   catalogSynced,
   preferDemoCatalog,
-  cloudGDriveConfig,
+  cloudGDriveConfig: _cloudGDriveConfig,
   isSessionExpired,
   canExtendOnce,
   onStartSessionTimer,
@@ -180,16 +166,18 @@ export function BoothFlow({
     typeof navigator === 'undefined' ? true : navigator.onLine !== false
   );
 
-  const [bgGdriveStatus, setBgGdriveStatus] = useState<'idle' | 'uploading' | 'ready' | 'error'>('idle');
-  const [bgGdriveProgress, setBgGdriveProgress] = useState<GDriveUploadProgress | null>(null);
-
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const countdownTimerRef = useRef<number | null>(null);
   const retakeTargetRef = useRef<RetakeTarget | null>(null);
-  const bgTrackerRef = useRef<BgUploadTracker | null>(null);
-  const bgTrackerSeqRef = useRef(0);
-  const failedCloudOrderIdsRef = useRef<Set<string>>(new Set());
+  /** The order this guest last tried to send (backed up on the iPad) while it is not yet confirmed. */
+  const activePendingOrderRef = useRef<{
+    orderId: string;
+    orderCode: string;
+    capturedAt: string;
+    lastTriedAt: number;
+    backedUp: boolean;
+  } | null>(null);
   const softwareZoomRef = useRef<number>(NORMAL_SOFTWARE_ZOOM);
   const cameraDevicesRef = useRef<{ normalId: string | null; wideId: string | null }>({
     normalId: null,
@@ -215,6 +203,25 @@ export function BoothFlow({
   useEffect(() => {
     retakeTargetRef.current = retakeTarget;
   }, [retakeTarget]);
+
+  // Block new sessions until the booth really talks to the cashier server: an order made from a
+  // stale/default catalog can be rejected by Firestore later and never reach the cashier.
+  const [syncWaitExpired, setSyncWaitExpired] = useState(false);
+  useEffect(() => {
+    if (catalogSynced) {
+      setSyncWaitExpired(false);
+      return;
+    }
+    const t = window.setTimeout(() => setSyncWaitExpired(true), 12000);
+    return () => window.clearTimeout(t);
+  }, [catalogSynced]);
+  const serverStatus: 'ready' | 'connecting' | 'offline' | 'demo' = catalogSynced
+    ? 'ready'
+    : !syncWaitExpired
+      ? 'connecting'
+      : preferDemoCatalog
+        ? 'demo'
+        : 'offline';
 
   const activePkgs = packages.filter((p) => p.isActive);
   const activeFrames = frames.filter((f) => f.active);
@@ -506,187 +513,11 @@ export function BoothFlow({
     setOrderError(null);
     setRetakeTarget(null);
     setLastCapturedId(null);
-    bgTrackerRef.current = null;
-    failedCloudOrderIdsRef.current.clear();
-    setBgGdriveStatus('idle');
-    setBgGdriveProgress(null);
+    activePendingOrderRef.current = null;
   }, [stopCamera]);
 
-  const resolveEffectiveGdriveConfig = useCallback((): GoogleDriveConfig => {
-    const local = getGDriveConfig();
-    if (cloudGDriveConfig?.webAppUrl) {
-      return {
-        webAppUrl: cloudGDriveConfig.webAppUrl,
-        rootFolderId: cloudGDriveConfig.rootFolderId,
-        secretKey: local.secretKey,
-      };
-    }
-    return local;
-  }, [cloudGDriveConfig]);
-
-  // Start Google Drive upload in background as soon as the guest enters package selection
-  useEffect(() => {
-    if (step !== 'checkout' || currentOrderId || !finalCompositePng) return;
-
-    const gdriveCfg = resolveEffectiveGdriveConfig();
-    if (!gdriveCfg.webAppUrl.trim()) return;
-
-    const signature = `${finalCompositePng.length}:${finalCompositePng.slice(-48)}:${photos
-      .map((p) => `${p.id}:${p.dataUrl.length}`)
-      .join('|')}`;
-    const prevTracker = bgTrackerRef.current;
-
-    if (prevTracker && prevTracker.signature === signature && prevTracker.status !== 'error') {
-      return;
-    }
-
-    const trackerId = ++bgTrackerSeqRef.current;
-    const draftOrderId =
-      prevTracker?.draftOrderId ||
-      `ord-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    const draftOrderCode =
-      prevTracker?.draftOrderCode || `WHP-${Math.floor(1000 + Math.random() * 9000)}`;
-
-    let resolveFolderReady!: (v: { folderId: string; folderUrl: string } | null) => void;
-    const folderReadyPromise = new Promise<{ folderId: string; folderUrl: string } | null>(
-      (resolve) => {
-        resolveFolderReady = resolve;
-      }
-    );
-
-    const tracker: BgUploadTracker = {
-      id: trackerId,
-      draftOrderId,
-      draftOrderCode,
-      signature,
-      folderId: prevTracker?.folderId,
-      folderUrl: prevTracker?.folderUrl,
-      status: 'uploading',
-      result: null,
-      submittedOrderId: null,
-      orderCreatedPromise: null,
-      folderReadyPromise,
-    };
-    bgTrackerRef.current = tracker;
-    setBgGdriveStatus('uploading');
-    setBgGdriveProgress(null);
-
-    const rawPhotosSnapshot = photos.map((photo, idx) => ({
-      filename: `Pose-${String(idx + 1).padStart(2, '0')}.jpg`,
-      dataUrl: photo.dataUrl,
-    }));
-    const compositeSnapshot = finalCompositePng;
-    const useCloudSync = !preferDemoCatalog;
-
-    void (async () => {
-      try {
-        let reuseFolderId = prevTracker?.folderId;
-        if (!reuseFolderId && prevTracker?.status === 'uploading') {
-          const prevFolder = await Promise.race([
-            prevTracker.folderReadyPromise,
-            new Promise<null>((r) => window.setTimeout(() => r(null), 4000)),
-          ]);
-          if (prevFolder?.folderId) {
-            reuseFolderId = prevFolder.folderId;
-            tracker.folderId = prevFolder.folderId;
-            tracker.folderUrl = prevFolder.folderUrl;
-          }
-        }
-
-        const placeholderOrder: PhotoboothOrder = {
-          id: draftOrderId,
-          orderCode: draftOrderCode,
-          packageId: '',
-          packageName: '',
-          frameId: '',
-          includesDoodle: false,
-          wantsPrint: false,
-          doodleNotes: '',
-          totalAmount: 0,
-          paymentStatus: 'PENDING_VERIFICATION',
-          printStatus: 'NOT_APPLICABLE',
-          workflowStatus: 'Waiting for Payment',
-          previewThumbUrl: '',
-          originalChunks: 1,
-          finalChunks: 0,
-          doodleDone: false,
-          ...(reuseFolderId ? { gdriveFolderId: reuseFolderId } : {}),
-        };
-
-        const res = await uploadOrderToGoogleDrive(
-          gdriveCfg,
-          placeholderOrder,
-          compositeSnapshot,
-          rawPhotosSnapshot,
-          reuseFolderId,
-          (progress) => {
-            if (bgTrackerRef.current?.id === trackerId) {
-              setBgGdriveProgress(progress);
-            }
-          },
-          (folder) => {
-            tracker.folderId = folder.folderId;
-            tracker.folderUrl = folder.folderUrl;
-            resolveFolderReady(folder);
-
-            if (tracker.submittedOrderId) {
-              const targetId = tracker.submittedOrderId;
-              void (async () => {
-                await tracker.orderCreatedPromise?.catch(() => {});
-                updateDemoOrder(targetId, {
-                  gdriveFolderId: folder.folderId,
-                  gdriveFolderUrl: folder.folderUrl,
-                });
-                if (useCloudSync) {
-                  await saveOrderGDriveMeta(
-                    targetId,
-                    { folderId: folder.folderId, folderUrl: folder.folderUrl, fileCount: 0 },
-                    { kind: 'original', docId: 'gdrive_pending' }
-                  ).catch(() => {});
-                }
-              })();
-            }
-          }
-        );
-
-        tracker.status = 'ready';
-        tracker.result = res;
-        tracker.folderId = res.folderId;
-        tracker.folderUrl = res.folderUrl;
-        resolveFolderReady({ folderId: res.folderId, folderUrl: res.folderUrl });
-
-        if (bgTrackerRef.current?.id === trackerId) {
-          setBgGdriveStatus('ready');
-          setBgGdriveProgress({ uploadedFiles: res.fileCount, totalFiles: res.fileCount });
-        }
-
-        if (tracker.submittedOrderId) {
-          const targetId = tracker.submittedOrderId;
-          await tracker.orderCreatedPromise?.catch(() => {});
-          saveOrderGDriveLink(targetId, res);
-          updateDemoOrder(targetId, {
-            gdriveFolderId: res.folderId,
-            gdriveFolderUrl: res.folderUrl,
-            gdriveUploadedCount: res.fileCount,
-          });
-          if (useCloudSync) {
-            await saveOrderGDriveMeta(
-              targetId,
-              { folderId: res.folderId, folderUrl: res.folderUrl, fileCount: res.fileCount },
-              { kind: 'original', docId: 'gdrive_meta' }
-            ).catch(() => {});
-          }
-        }
-      } catch (err) {
-        console.warn('Background Booth GDrive upload skipped/failed (Admin fallback active):', err);
-        tracker.status = 'error';
-        resolveFolderReady(null);
-        if (bgTrackerRef.current?.id === trackerId) {
-          setBgGdriveStatus('error');
-        }
-      }
-    })();
-  }, [step, currentOrderId, finalCompositePng, photos, preferDemoCatalog, resolveEffectiveGdriveConfig]);
+  // Google Drive upload is done only by the cashier/admin device (one uploader = no duplicate or
+  // stale files). The booth just sends the HD order to Firestore as fast as possible.
 
   const handleStartNewSession = () => {
     resetAllSessionState();
@@ -953,6 +784,7 @@ export function BoothFlow({
     const pkgToSubmit = selectedPkg || activePkgs[0];
     const frameToSubmit = selectedFrame || activeFrames[0];
     if (!pkgToSubmit || !frameToSubmit || !finalCompositePng) return;
+    if (isSubmittingOrder) return;
 
     setIsSubmittingOrder(true);
     setSubmitStage('Menyiapkan pesanan...');
@@ -964,18 +796,10 @@ export function BoothFlow({
     const totalAmount = Math.max(0, subtotal - discountAmount);
     const notesWithVoucher = appendVoucherNote(doodleNotes, appliedVoucher, discountAmount);
 
-    const tracker = bgTrackerRef.current;
-    const canReuseDraftId =
-      Boolean(tracker?.draftOrderId) &&
-      !failedCloudOrderIdsRef.current.has(tracker!.draftOrderId);
-    const orderId = canReuseDraftId
-      ? tracker!.draftOrderId
-      : `ord-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    const orderCode =
-      tracker?.draftOrderCode || `WHP-${Math.floor(1000 + Math.random() * 9000)}`;
-    if (tracker) {
-      tracker.submittedOrderId = orderId;
-    }
+    const previousAttempt = activePendingOrderRef.current;
+    // Retries keep the same id: Firestore resumes a half-finished upload instead of duplicating it.
+    let orderId = previousAttempt?.orderId || newBoothOrderId();
+    let orderCode = previousAttempt?.orderCode || newBoothOrderCode();
 
     const rawPhotosPayload = photos.map((photo, idx) => ({
       filename: `Pose-${String(idx + 1).padStart(2, '0')}.jpg`,
@@ -989,7 +813,9 @@ export function BoothFlow({
       confirmedOrder: PhotoboothOrder;
     }> => {
       if (mustSyncCloud) {
-        await createPhotoboothOrder({
+        // 1) Back up the full order on this iPad BEFORE touching the network.
+        const capturedAt = previousAttempt?.capturedAt || new Date().toISOString();
+        const backup: PendingOrderRecord = {
           orderId,
           orderCode,
           pkg: pkgToSubmit,
@@ -1000,30 +826,36 @@ export function BoothFlow({
           fullPngDataUrl: finalCompositePng,
           previewThumbUrl,
           rawPhotos: rawPhotosPayload,
-          onProgress: (stage) => setSubmitStage(stage),
-        });
-
-        if (tracker?.result) {
-          await saveOrderGDriveMeta(
-            orderId,
-            {
-              folderId: tracker.result.folderId,
-              folderUrl: tracker.result.folderUrl,
-              fileCount: tracker.result.fileCount,
-            },
-            { kind: 'original', docId: 'gdrive_meta' }
-          ).catch(() => {});
-        } else if (tracker?.folderId && tracker?.folderUrl) {
-          await saveOrderGDriveMeta(
-            orderId,
-            {
-              folderId: tracker.folderId,
-              folderUrl: tracker.folderUrl,
-              fileCount: 0,
-            },
-            { kind: 'original', docId: 'gdrive_pending' }
-          ).catch(() => {});
+          capturedAt,
+          attempts: 0,
+        };
+        let backedUp = false;
+        try {
+          await savePendingOrder(backup);
+          backedUp = true;
+        } catch (backupErr) {
+          console.warn('iPad backup of order failed (continuing with direct send):', backupErr);
         }
+        activePendingOrderRef.current = {
+          orderId,
+          orderCode,
+          capturedAt,
+          lastTriedAt: Date.now(),
+          backedUp,
+        };
+
+        // 2) Send it (resumes partial uploads; re-files under a new id if the old one collides).
+        const onStage = (stage: string) => setSubmitStage(stage);
+        let delivered = backedUp
+          ? await deliverPendingOrder(orderId, onStage)
+          : await sendOrderWithoutBackup(backup, onStage);
+        if (!delivered) {
+          // Background sync delivered this backup a moment ago: re-check it on the server (fast resume).
+          delivered = await sendOrderWithoutBackup(backup, onStage);
+        }
+        orderId = delivered.orderId;
+        orderCode = delivered.orderCode;
+        activePendingOrderRef.current = null;
 
         const nowIso = new Date().toISOString();
         const confirmedOrder: PhotoboothOrder = {
@@ -1043,42 +875,9 @@ export function BoothFlow({
           originalChunks: 1,
           finalChunks: 0,
           doodleDone: false,
-          ...(tracker?.result?.folderId || tracker?.folderId
-            ? { gdriveFolderId: tracker?.result?.folderId || tracker?.folderId }
-            : {}),
-          ...(tracker?.result?.folderUrl || tracker?.folderUrl
-            ? { gdriveFolderUrl: tracker?.result?.folderUrl || tracker?.folderUrl }
-            : {}),
-          ...(typeof tracker?.result?.fileCount === 'number'
-            ? { gdriveUploadedCount: tracker.result.fileCount }
-            : {}),
           createdAt: nowIso,
           updatedAt: nowIso,
         };
-
-        // Mirror locally as cache only after Cloud Firestore confirms commit
-        try {
-          await createDemoOrder({
-            orderId,
-            orderCode,
-            pkg: pkgToSubmit,
-            frameId: frameToSubmit.id,
-            wantsPrint: effectivePrint,
-            doodleNotes: notesWithVoucher,
-            totalAmount,
-            previewThumbUrl,
-            fullPngDataUrl: finalCompositePng,
-            rawPhotos: rawPhotosPayload,
-            gdriveFolderId: tracker?.result?.folderId || tracker?.folderId,
-            gdriveFolderUrl: tracker?.result?.folderUrl || tracker?.folderUrl,
-            gdriveUploadedCount: tracker?.result?.fileCount,
-          });
-          if (tracker?.result) {
-            saveOrderGDriveLink(orderId, tracker.result);
-          }
-        } catch (localCacheErr) {
-          console.warn('Local cache mirror skipped after cloud sync:', localCacheErr);
-        }
 
         return { mode: 'cloud', confirmedOrder };
       }
@@ -1096,41 +895,27 @@ export function BoothFlow({
         previewThumbUrl,
         fullPngDataUrl: finalCompositePng,
         rawPhotos: rawPhotosPayload,
-        gdriveFolderId: tracker?.result?.folderId || tracker?.folderId,
-        gdriveFolderUrl: tracker?.result?.folderUrl || tracker?.folderUrl,
-        gdriveUploadedCount: tracker?.result?.fileCount,
       });
-
-      if (tracker?.result) {
-        saveOrderGDriveLink(orderId, tracker.result);
-      }
 
       return { mode: 'local-demo', confirmedOrder: localOrder };
     };
 
-    const creationPromise = persistOrder();
-    if (tracker) {
-      tracker.orderCreatedPromise = creationPromise.then(() => undefined);
-    }
-
     try {
-      const { mode, confirmedOrder } = await creationPromise;
+      const { mode, confirmedOrder } = await persistOrder();
       setOrderSyncMode(mode);
       setLiveOrder(confirmedOrder);
-      setCurrentOrderId(orderId);
+      setCurrentOrderId(confirmedOrder.id);
     } catch (err) {
-      if (mustSyncCloud) {
-        failedCloudOrderIdsRef.current.add(orderId);
-      }
-      if (tracker) {
-        tracker.submittedOrderId = null;
-        tracker.orderCreatedPromise = null;
-      }
       console.error('Order submission failed:', err);
-      const message =
+      const baseMessage =
         err instanceof Error && err.message
           ? err.message
           : 'Gagal mengirim pesanan ke meja kasir. Periksa Wi-Fi lalu coba lagi.';
+      const active = activePendingOrderRef.current;
+      if (active) active.lastTriedAt = Date.now();
+      const message = active?.backedUp
+        ? `${baseMessage} Foto sudah dicadangkan di iPad ini (kode ${active.orderCode}) dan akan dikirim ulang otomatis ke kasir saat Wi-Fi kembali.`
+        : baseMessage;
       setOrderError(message);
     } finally {
       setIsSubmittingOrder(false);
@@ -1138,12 +923,50 @@ export function BoothFlow({
     }
   };
 
+  // Keep latest values for the background sync callbacks.
+  const handleSubmitOrderRef = useRef(handleSubmitOrder);
+  handleSubmitOrderRef.current = handleSubmitOrder;
+  const checkoutStateRef = useRef({ step, orderError, isSubmittingOrder, currentOrderId });
+  checkoutStateRef.current = { step, orderError, isSubmittingOrder, currentOrderId };
+
+  const pendingSync = usePendingOrderSync({
+    enabled: !preferDemoCatalog,
+    getSkipOrderId: () => {
+      const active = activePendingOrderRef.current;
+      if (!active) return null;
+      return Date.now() - active.lastTriedAt < ACTIVE_ORDER_GRACE_MS ? active.orderId : null;
+    },
+    onAfterSweep: () => {
+      // If background sync delivered the order still shown with an error on checkout,
+      // re-run the submit so the screen moves on to the payment QR (fast resume, no duplicate).
+      const active = activePendingOrderRef.current;
+      const st = checkoutStateRef.current;
+      if (
+        !active?.backedUp ||
+        st.step !== 'checkout' ||
+        !st.orderError ||
+        st.isSubmittingOrder ||
+        st.currentOrderId
+      ) {
+        return;
+      }
+      void getPendingOrder(active.orderId)
+        .then((rec) => {
+          if (!rec && activePendingOrderRef.current?.orderId === active.orderId) {
+            void handleSubmitOrderRef.current();
+          }
+        })
+        .catch(() => {});
+    },
+  });
+
   const renderStepContent = () => {
     if (step === 'welcome') {
       return (
         <WelcomeStep
           activeFrames={activeFrames}
           onStartSession={handleStartNewSession}
+          serverStatus={serverStatus}
         />
       );
     }
@@ -1272,8 +1095,8 @@ export function BoothFlow({
           orderSyncMode={orderSyncMode}
           currentOrderId={currentOrderId}
           liveOrder={liveOrder}
-          bgGdriveStatus={bgGdriveStatus}
-          bgGdriveProgress={bgGdriveProgress}
+          bgGdriveStatus="idle"
+          bgGdriveProgress={null}
           onSubmitOrder={handleSubmitOrder}
           onResetBoothNow={handleResetToWelcome}
         />
@@ -1297,6 +1120,19 @@ export function BoothFlow({
           {renderStepContent()}
         </motion.div>
       </AnimatePresence>
+
+      {step === 'welcome' && (
+        <PendingOrdersPanel
+          pendingOrders={pendingSync.pendingOrders}
+          syncing={pendingSync.syncing}
+          busyOrderId={pendingSync.busyOrderId}
+          isOnline={isOnline}
+          onRetryAll={() => void pendingSync.retryAll()}
+          onRetryOne={(id) => void pendingSync.retryOne(id)}
+          onDownloadBackup={(id) => void pendingSync.downloadBackup(id)}
+          onRemove={(id) => void pendingSync.removeOne(id)}
+        />
+      )}
 
       {isSessionExpired &&
         step !== 'welcome' &&

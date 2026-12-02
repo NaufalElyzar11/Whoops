@@ -30,5 +30,7 @@ Ikuti langkah-langkah berikut sekali saja menggunakan akun Google Drive studio:
    - Buka **Admin Dashboard (`/?admin=1`) -> Tab Harga, Paket & Voucher -> Integrasi Google Drive**.
    - Tempel URL `/exec` ke kolom **URL Web App Google Apps Script**, isi **ID Folder Induk GDrive** (atau tempel URL foldernya langsung), lalu klik **Simpan URL Apps Script** dan tekan **Tes Koneksi Google Drive**.
 
+> **Versi terbaru: v3.0.0.** Setelah deploy, tombol **Tes Koneksi Google Drive** di Admin Dashboard akan menampilkan `script v3.0.0`. Versi lama (v2) masih bisa dipakai, tetapi folder pesanan yang ditolak tidak otomatis dibuang ke Sampah dan upload ulang yang terputus bisa membuat folder kosong tambahan.
+
 > **Catatan jika memperbarui kode `Code.gs` di kemudian hari:**
 > Setelah mengubah isi `Code.gs`, jangan hanya menekan Save. Klik **Deploy -> Manage deployments -> ikon pensil (Edit) -> Version: New version -> Deploy** agar perubahan langsung aktif pada URL `/exec` yang sama.

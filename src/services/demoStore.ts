@@ -31,6 +31,8 @@ export interface OrderGDriveLinkInfo {
   folderId: string;
   folderUrl: string;
   fileCount: number;
+  /** True once the doodle version (DOODLE-4R) is in the folder too. */
+  doodleUploaded?: boolean;
 }
 
 const DEMO_STATE_KEY = 'whoops_demo_state_v1';

@@ -24,6 +24,7 @@ import {
   CANVAS_4R_HEIGHT,
   CANVAS_4R_WIDTH,
   compositeDoodleOntoOriginal,
+  isFullResolution4R,
 } from '../utils/canvasEngine';
 
 interface DoodleStudioModalProps {
@@ -84,30 +85,47 @@ export function DoodleStudioModal({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [onClose]);
 
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [reloadTick, setReloadTick] = useState(0);
+
   useEffect(() => {
     let cancelled = false;
     setLoadingOriginal(true);
+    setLoadError(null);
+    setOriginalUrl(null);
 
+    // IMPORTANT: never fall back to order.previewThumbUrl (260px). Drawing on the thumbnail and
+    // saving it produced blurry "preview" files in Google Drive and on prints.
     const loadOriginal = async () => {
       try {
+        let url: string | null = null;
         const localMedia = await getDemoOrderMedia(order.id);
-        if (localMedia?.fullCompositePng) {
-          if (!cancelled) setOriginalUrl(localMedia.fullCompositePng);
-          return;
+        if (localMedia?.fullCompositePng && (await isFullResolution4R(localMedia.fullCompositePng))) {
+          url = localMedia.fullCompositePng;
         }
-        if (useCloud) {
-          const url = await fetchOrderMediaWithRetry(order.id, 'original', order.originalChunks, 5, 850);
-          if (!cancelled && url) {
-            setOriginalUrl(url);
-            return;
+        if (!url && useCloud && order.originalChunks > 0) {
+          const cloudUrl = await fetchOrderMediaWithRetry(
+            order.id,
+            'original',
+            order.originalChunks,
+            8,
+            1200
+          );
+          if (cloudUrl && (await isFullResolution4R(cloudUrl))) {
+            url = cloudUrl;
           }
         }
-        if (!cancelled) {
-          setOriginalUrl(order.previewThumbUrl || null);
+        if (cancelled) return;
+        if (url) {
+          setOriginalUrl(url);
+        } else {
+          setLoadError(
+            'File foto HD (4R) pesanan ini belum bisa dimuat dari server. Kemungkinan foto masih dikirim dari booth atau Wi-Fi kasir lambat. Tunggu sebentar lalu tekan "Coba Muat Lagi". Doodle tidak boleh dibuat di atas foto preview karena hasilnya akan buram.'
+          );
         }
       } catch {
         if (!cancelled) {
-          setOriginalUrl(order.previewThumbUrl || null);
+          setLoadError('Gagal memuat foto HD. Periksa Wi-Fi lalu tekan "Coba Muat Lagi".');
         }
       } finally {
         if (!cancelled) setLoadingOriginal(false);
@@ -119,7 +137,7 @@ export function DoodleStudioModal({
     return () => {
       cancelled = true;
     };
-  }, [order.id, order.originalChunks, order.previewThumbUrl, useCloud]);
+  }, [order.id, order.originalChunks, useCloud, reloadTick]);
 
   const pushHistory = () => {
     const canvas = drawCanvasRef.current;
@@ -318,7 +336,11 @@ export function DoodleStudioModal({
       onSaved(fullPngDataUrl);
     } catch (err) {
       console.error(err);
-      setSaveError('Gagal menyimpan hasil doodle. Silakan coba lagi.');
+      setSaveError(
+        err instanceof Error && err.message && !err.message.startsWith('{')
+          ? err.message
+          : 'Gagal menyimpan hasil doodle. Periksa Wi-Fi lalu coba lagi.'
+      );
     } finally {
       setIsSaving(false);
     }
@@ -356,6 +378,18 @@ export function DoodleStudioModal({
                 <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-xs text-[#61433B]">
                   <Loader2 className="w-6 h-6 animate-spin text-[#6D1D3A]" />
                   <span>Memuat foto asli 300 DPI...</span>
+                </div>
+              ) : loadError || !originalUrl ? (
+                <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 p-5 text-center text-xs text-[#3A231E] bg-amber-50">
+                  <span className="leading-relaxed">{loadError || 'Foto HD belum tersedia.'}</span>
+                  <button
+                    type="button"
+                    onClick={() => setReloadTick((n) => n + 1)}
+                    className="whoops-btn whoops-btn-primary px-4 py-2 text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    Coba Muat Lagi
+                  </button>
                 </div>
               ) : (
                 <>
@@ -547,7 +581,7 @@ export function DoodleStudioModal({
               </button>
               <button
                 onClick={handleSaveDoodle}
-                disabled={isSaving || loadingOriginal || !originalUrl}
+                disabled={isSaving || loadingOriginal || !originalUrl || Boolean(loadError)}
                 className="whoops-btn whoops-btn-primary px-6 py-2.5 text-sm inline-flex items-center gap-2 cursor-pointer"
               >
                 {isSaving ? (

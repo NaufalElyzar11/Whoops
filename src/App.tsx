@@ -239,7 +239,11 @@ export default function App() {
   }
 
   const adminUsingCloud = Boolean(user && !cloudAccessDenied);
-  const preferDemoCatalog = !adminUsingCloud && demoState.hasCustomCatalog;
+  const catalogSynced = packagesSynced && framesSynced;
+  // The cloud catalog always wins once it is reachable. Previously any device that had ever edited
+  // the catalog in local demo mode (hasCustomCatalog) silently switched to "local demo" forever, so
+  // its booth orders never reached the cashier.
+  const preferDemoCatalog = !adminUsingCloud && !catalogSynced && demoState.hasCustomCatalog;
 
   const settings = preferDemoCatalog ? demoState.settings : cloudSettings;
   const rawPackages = preferDemoCatalog
@@ -263,7 +267,6 @@ export default function App() {
     : framesSynced
       ? cloudFrames
       : demoState.frames;
-  const catalogSynced = packagesSynced && framesSynced;
 
   const navigateToBooth = useCallback(() => {
     try {

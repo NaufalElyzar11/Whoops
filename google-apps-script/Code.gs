@@ -1,8 +1,18 @@
-// Google Apps Script Web App untuk WHOOPS! Photobooth
+// Google Apps Script Web App untuk WHOOPS! Photobooth (v3.0.0)
 // Pasang di https://script.google.com menggunakan akun Google Drive studio.
+//
+// Perubahan v3 (dibanding v2):
+// - 'ensure_folder': folder pesanan dibuat SEKALI per pesanan (dicatat per orderId), jadi upload ulang /
+//   retry tidak lagi membuat folder ganda.
+// - Kunci (LockService) saat membuat folder & mengganti file, mencegah file dobel bila ada 2 upload bersamaan.
+// - 'trash_folder': memindahkan folder pesanan yang DITOLAK ke Sampah (hanya folder yang dibuat script ini).
+// - File dengan nama sama tidak pernah dobel: versi lama dipindah ke Sampah sebelum versi baru disimpan.
 
 var SCRIPT_SECRET = ''; // Opsional: isi kunci rahasia jika ingin membatasi akses (samakan dengan Admin Dashboard)
 var DEFAULT_ROOT_FOLDER_ID = ''; // Opsional: ID atau URL folder induk Google Drive untuk menampung semua folder pesanan
+
+var SCRIPT_VERSION = '3.0.0';
+var ORDER_PROP_PREFIX = 'ord_';
 
 function jsonOutput(payload) {
   return ContentService
@@ -18,6 +28,10 @@ function extractFolderId(rawValue) {
   var idMatch = val.match(/[?&]id=([a-zA-Z0-9_-]+)/);
   if (idMatch && idMatch[1]) return idMatch[1];
   return val;
+}
+
+function cleanOrderId(raw) {
+  return (raw || '').toString().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 100);
 }
 
 function getOrResolveTargetParent(rootFolderId) {
@@ -49,11 +63,78 @@ function countActiveFiles(folder) {
   return count;
 }
 
+function getActiveFolder(folderId) {
+  if (!folderId) return null;
+  try {
+    var candidate = DriveApp.getFolderById(folderId);
+    if (candidate && !candidate.isTrashed()) return candidate;
+  } catch (err) {
+    // Not found / no access
+  }
+  return null;
+}
+
+function rememberOrderFolder(orderId, folderId) {
+  if (!orderId) return;
+  try {
+    PropertiesService.getScriptProperties().setProperty(ORDER_PROP_PREFIX + orderId, folderId);
+  } catch (err) {
+    // Property store full: folder still works, it just won't be de-duplicated on retry
+  }
+}
+
+function lookupOrderFolder(orderId) {
+  if (!orderId) return null;
+  try {
+    var id = PropertiesService.getScriptProperties().getProperty(ORDER_PROP_PREFIX + orderId);
+    return id ? getActiveFolder(id) : null;
+  } catch (err) {
+    return null;
+  }
+}
+
+function isFolderOwnedByScript(orderId, folderId) {
+  if (!orderId || !folderId) return false;
+  try {
+    return PropertiesService.getScriptProperties().getProperty(ORDER_PROP_PREFIX + orderId) === folderId;
+  } catch (err) {
+    return false;
+  }
+}
+
+// Returns { folder, sharingWarning }. Must be called while holding the script lock.
+function resolveOrderFolder(body) {
+  var orderId = cleanOrderId(body.orderId);
+  var orderCode = (body.orderCode || 'WHP-ORDER').toString().replace(/[^a-zA-Z0-9_-]/g, '');
+
+  var folder = getActiveFolder(extractFolderId(body.folderId));
+  if (!folder) folder = lookupOrderFolder(orderId);
+
+  var sharingWarning = '';
+  if (!folder) {
+    var parent = getOrResolveTargetParent(body.rootFolderId);
+    var dateStamp = Utilities.formatDate(
+      new Date(),
+      Session.getScriptTimeZone() || 'Asia/Jakarta',
+      'yyyy-MM-dd_HHmm'
+    );
+    folder = parent.createFolder('WHOOPS_' + dateStamp + '_' + orderCode);
+    try {
+      folder.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+    } catch (shareErr) {
+      sharingWarning =
+        'Folder berhasil dibuat, tetapi izin link publik dibatasi oleh kebijakan akun Google ini.';
+    }
+  }
+  rememberOrderFolder(orderId, folder.getId());
+  return { folder: folder, sharingWarning: sharingWarning };
+}
+
 function doGet() {
   return jsonOutput({
     ok: true,
     service: 'WHOOPS! Photobooth Google Drive Uploader',
-    version: '2.0.0',
+    version: SCRIPT_VERSION,
     hasSecret: Boolean(SCRIPT_SECRET),
     hasDefaultRootFolder: Boolean(extractFolderId(DEFAULT_ROOT_FOLDER_ID)),
     timestamp: new Date().toISOString(),
@@ -61,6 +142,7 @@ function doGet() {
 }
 
 function doPost(e) {
+  var lock = null;
   try {
     if (!e || !e.postData || !e.postData.contents) {
       return jsonOutput({ ok: false, error: 'Payload kosong.' });
@@ -77,44 +159,31 @@ function doPost(e) {
       var parentCheck = getOrResolveTargetParent(body.rootFolderId);
       return jsonOutput({
         ok: true,
-        message: 'Terhubung ke Google Drive folder: ' + parentCheck.getName(),
+        version: SCRIPT_VERSION,
+        message: 'Terhubung ke Google Drive folder: ' + parentCheck.getName() + ' (script v' + SCRIPT_VERSION + ')',
         folderId: parentCheck.getId(),
         folderName: parentCheck.getName(),
       });
     }
 
-    var orderCode = (body.orderCode || 'WHP-ORDER').toString().replace(/[^a-zA-Z0-9_-]/g, '');
-    var folder = null;
-    var requestedFolderId = extractFolderId(body.folderId);
-
-    if (requestedFolderId) {
-      try {
-        var candidate = DriveApp.getFolderById(requestedFolderId);
-        if (candidate && !candidate.isTrashed()) {
-          folder = candidate;
-        }
-      } catch (err) {
-        folder = null;
-      }
+    lock = LockService.getScriptLock();
+    if (!lock.tryLock(25000)) {
+      return jsonOutput({ ok: false, error: 'Server Google Drive sibuk (lock timeout), try again.' });
     }
 
-    var sharingWarning = '';
-    if (!folder) {
-      var parent = getOrResolveTargetParent(body.rootFolderId);
-      var dateStamp = Utilities.formatDate(
-        new Date(),
-        Session.getScriptTimeZone() || 'Asia/Jakarta',
-        'yyyy-MM-dd_HHmm'
-      );
-      var folderName = 'WHOOPS_' + dateStamp + '_' + orderCode;
-      folder = parent.createFolder(folderName);
-      try {
-        folder.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
-      } catch (shareErr) {
-        sharingWarning =
-          'Folder berhasil dibuat, tetapi izin link publik dibatasi oleh kebijakan akun Google ini.';
+    if (action === 'trash_folder') {
+      var trashId = extractFolderId(body.folderId);
+      var trashOrderId = cleanOrderId(body.orderId);
+      if (!isFolderOwnedByScript(trashOrderId, trashId)) {
+        return jsonOutput({ ok: true, trashed: false, version: SCRIPT_VERSION });
       }
+      var toTrash = getActiveFolder(trashId);
+      if (toTrash) toTrash.setTrashed(true);
+      return jsonOutput({ ok: true, trashed: Boolean(toTrash), version: SCRIPT_VERSION });
     }
+
+    var resolved = resolveOrderFolder(body);
+    var folder = resolved.folder;
 
     var replaceExisting = body.replaceExisting !== false;
     var files = Array.isArray(body.files) ? body.files : [];
@@ -125,35 +194,40 @@ function doPost(e) {
       if (!item || !item.base64) continue;
       var filename = (item.filename || ('WHOOPS-' + (i + 1) + '.png')).toString();
 
+      var bytes = Utilities.base64Decode(item.base64);
+      var blob = Utilities.newBlob(bytes, item.mimeType || 'image/png', filename);
+
       if (replaceExisting) {
         var existingFiles = folder.getFilesByName(filename);
         while (existingFiles.hasNext()) {
           existingFiles.next().setTrashed(true);
         }
       }
-
-      var bytes = Utilities.base64Decode(item.base64);
-      var blob = Utilities.newBlob(
-        bytes,
-        item.mimeType || 'image/png',
-        filename
-      );
       folder.createFile(blob);
       uploadedCount++;
     }
 
     return jsonOutput({
       ok: true,
+      version: SCRIPT_VERSION,
       folderId: folder.getId(),
       folderUrl: folder.getUrl(),
       fileCount: uploadedCount,
       totalFiles: countActiveFiles(folder),
-      sharingWarning: sharingWarning,
+      sharingWarning: resolved.sharingWarning,
     });
   } catch (err) {
     return jsonOutput({
       ok: false,
       error: err && err.message ? err.message : String(err),
     });
+  } finally {
+    if (lock) {
+      try {
+        lock.releaseLock();
+      } catch (releaseErr) {
+        // ignore
+      }
+    }
   }
 }

@@ -9,6 +9,8 @@ import { WhoopsLogo } from '../WhoopsLogo';
 interface WelcomeStepProps {
   activeFrames: PhotoFrame[];
   onStartSession: () => void;
+  /** 'ready' = connected to the cashier server; 'connecting' / 'offline' block new sessions. */
+  serverStatus?: 'ready' | 'connecting' | 'offline' | 'demo';
 }
 
 const STUDIO_STEPS = [
@@ -18,7 +20,12 @@ const STUDIO_STEPS = [
   { num: '04', title: 'Bayar di Kasir', desc: 'Pilih paket lalu langsung ke meja kasir.' },
 ];
 
-export function WelcomeStep({ activeFrames, onStartSession }: WelcomeStepProps) {
+export function WelcomeStep({
+  activeFrames,
+  onStartSession,
+  serverStatus = 'ready',
+}: WelcomeStepProps) {
+  const canStart = serverStatus === 'ready' || serverStatus === 'demo';
   const [showcaseIdx, setShowcaseIdx] = useState(0);
   const currentFrame = activeFrames.length > 0 ? activeFrames[showcaseIdx % activeFrames.length] : null;
 
@@ -59,13 +66,27 @@ export function WelcomeStep({ activeFrames, onStartSession }: WelcomeStepProps) 
             <div className="flex flex-col lg:flex-row lg:items-stretch gap-3 mb-6">
               <motion.button
                 type="button"
-                onClick={onStartSession}
-                whileHover={{ y: -2 }}
-                whileTap={{ scale: 0.96 }}
-                className="whoops-btn whoops-btn-primary text-base sm:text-lg px-6 py-4 inline-flex items-center justify-center gap-2.5 cursor-pointer w-full lg:w-auto whitespace-nowrap shrink-0"
+                onClick={canStart ? onStartSession : undefined}
+                disabled={!canStart}
+                whileHover={canStart ? { y: -2 } : undefined}
+                whileTap={canStart ? { scale: 0.96 } : undefined}
+                className="whoops-btn whoops-btn-primary text-base sm:text-lg px-6 py-4 inline-flex items-center justify-center gap-2.5 cursor-pointer w-full lg:w-auto whitespace-nowrap shrink-0 disabled:opacity-60 disabled:cursor-not-allowed"
               >
-                <Camera className="w-5 h-5 shrink-0" aria-hidden="true" />
-                <span>START PHOTO SESSION</span>
+                {canStart ? (
+                  <Camera className="w-5 h-5 shrink-0" aria-hidden="true" />
+                ) : (
+                  <RefreshCw
+                    className={`w-5 h-5 shrink-0 ${serverStatus === 'connecting' ? 'animate-spin' : ''}`}
+                    aria-hidden="true"
+                  />
+                )}
+                <span>
+                  {canStart
+                    ? 'START PHOTO SESSION'
+                    : serverStatus === 'offline'
+                      ? 'BELUM TERHUBUNG'
+                      : 'MENGHUBUNGKAN...'}
+                </span>
               </motion.button>
               <div className="flex-1 flex items-center justify-center lg:justify-start gap-2.5 text-xs text-[#61433B] bg-[#EFE2CE]/80 border-2 border-[#3A231E]/35 rounded-2xl px-4 py-3 text-center lg:text-left leading-snug">
                 <Clock className="w-4 h-4 text-[#6D1D3A] shrink-0 hidden sm:block" aria-hidden="true" />
@@ -76,6 +97,20 @@ export function WelcomeStep({ activeFrames, onStartSession }: WelcomeStepProps) 
                 </span>
               </div>
             </div>
+
+            {serverStatus === 'offline' && (
+              <div className="mb-5 p-3.5 rounded-2xl bg-amber-50 border-2 border-[#3A231E] text-xs text-[#3A231E] text-left leading-relaxed">
+                <b>Booth belum terhubung ke server kasir.</b> Periksa Wi-Fi iPad ini, lalu muat ulang
+                halaman (tarik ke bawah / tombol reload). Sesi foto baru dibuka setelah koneksi siap
+                supaya pesanan pasti masuk ke kasir.
+              </div>
+            )}
+            {serverStatus === 'demo' && (
+              <div className="mb-5 p-3.5 rounded-2xl bg-amber-50 border-2 border-[#3A231E] text-xs text-[#3A231E] text-left leading-relaxed">
+                <b>MODE DEMO LOKAL:</b> pesanan dari perangkat ini TIDAK dikirim ke kasir. Jangan
+                dipakai untuk pelanggan sungguhan.
+              </div>
+            )}
 
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-left">
               {STUDIO_STEPS.map((item, idx) => (

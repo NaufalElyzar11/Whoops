@@ -8,6 +8,7 @@ import {
   onSnapshot,
   orderBy,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   Timestamp,
@@ -272,7 +273,38 @@ export class CloudOrderSyncError extends Error {
   }
 }
 
+/**
+ * Thrown when a retry reuses an orderId whose Firestore doc already exists but describes a
+ * different order (guest changed package/photo after a failed send). Caller must pick a new id.
+ */
+export class OrderIdConflictError extends Error {
+  readonly orderId: string;
+
+  constructor(orderId: string) {
+    super(`Pesanan ${orderId} sudah ada di server dengan isi berbeda.`);
+    this.name = 'OrderIdConflictError';
+    this.orderId = orderId;
+  }
+}
+
 const ORDER_DOC_TIMEOUT_MS = 15000;
+export const UPLOAD_DONE_DOC_ID = 'upload_done';
+const GDRIVE_LOCK_DOC_ID = 'gdrive_lock';
+
+const ORDER_CODE_ALPHABET = '23456789ABCDEFGHJKMNPQRSTUVWXYZ';
+
+/** 5 random chars (no 0/O/1/I/L) => ~28 million codes, so two guests practically never share one. */
+export function generateOrderCode(): string {
+  let out = '';
+  const cryptoObj = typeof crypto !== 'undefined' ? crypto : null;
+  for (let i = 0; i < 5; i++) {
+    const r = cryptoObj?.getRandomValues
+      ? cryptoObj.getRandomValues(new Uint32Array(1))[0]
+      : Math.floor(Math.random() * 1e9);
+    out += ORDER_CODE_ALPHABET[r % ORDER_CODE_ALPHABET.length];
+  }
+  return `WHP-${out}`;
+}
 const MEDIA_BATCH_TIMEOUT_MS = 20000;
 const MEDIA_WRITE_CONCURRENCY = 3;
 
@@ -379,8 +411,7 @@ export async function createPhotoboothOrder(input: CreateOrderInput): Promise<st
 
   const orderId =
     input.orderId || `ord-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-  const orderCode =
-    input.orderCode || `WHP-${Math.floor(1000 + Math.random() * 9000)}`;
+  const orderCode = input.orderCode || generateOrderCode();
   const sanitizedNotes = input.doodleNotes.trim().slice(0, 300);
 
   const fittedComposite = await fitCompositeDataUrlUnderLimit(
@@ -395,34 +426,88 @@ export async function createPhotoboothOrder(input: CreateOrderInput): Promise<st
     );
   }
 
+  const thumbForDoc = input.previewThumbUrl.slice(0, 349000);
+  const orderRef = doc(db, 'orders', orderId);
+
   input.onProgress?.('Mendaftarkan pesanan ke meja kasir...');
+
+  // Retries reuse the same orderId: if an earlier attempt already created the order doc
+  // (e.g. Wi-Fi dropped mid-upload), resume and only send the missing pieces.
+  let resumingExistingOrder = false;
   try {
-    await withTimeout(
-      setDoc(doc(db, 'orders', orderId), {
-        orderCode,
-        packageId: input.pkg.id,
-        packageName: input.pkg.name.slice(0, 80),
-        frameId: input.frameId,
-        includesDoodle: input.pkg.includesDoodle,
-        wantsPrint: input.wantsPrint,
-        doodleNotes: sanitizedNotes,
-        totalAmount: Number(input.totalAmount),
-        paymentStatus: 'PENDING_VERIFICATION',
-        printStatus: input.wantsPrint ? 'QUEUED' : 'NOT_APPLICABLE',
-        workflowStatus: 'Waiting for Payment',
-        previewThumbUrl: input.previewThumbUrl.slice(0, 349000),
-        originalChunks: chunks.length,
-        finalChunks: 0,
-        doodleDone: false,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      }),
+    assertDeviceOnline();
+    const existingSnap = await withTimeout(
+      getDoc(orderRef),
       ORDER_DOC_TIMEOUT_MS,
       'Koneksi ke server kasir terlalu lambat atau terputus. Periksa Wi-Fi booth lalu tekan Coba Kirim Ulang ke Kasir. Foto kamu tetap aman.'
     );
+    if (existingSnap.exists()) {
+      const existing = existingSnap.data() as Partial<PhotoboothOrder>;
+      if (
+        existing.orderCode === orderCode &&
+        existing.paymentStatus &&
+        existing.paymentStatus !== 'PENDING_VERIFICATION'
+      ) {
+        // The cashier already verified/rejected this order: it has been handled, nothing left to send
+        // (and Firestore rules would refuse more booth writes anyway).
+        input.onProgress?.('Pesanan sudah diproses kasir.');
+        return orderId;
+      }
+      const sameOrder =
+        existing.orderCode === orderCode &&
+        existing.packageId === input.pkg.id &&
+        existing.frameId === input.frameId &&
+        existing.wantsPrint === input.wantsPrint &&
+        Number(existing.totalAmount) === Number(input.totalAmount) &&
+        existing.doodleNotes === sanitizedNotes &&
+        existing.originalChunks === chunks.length &&
+        existing.previewThumbUrl === thumbForDoc;
+      if (!sameOrder) {
+        throw new OrderIdConflictError(orderId);
+      }
+      resumingExistingOrder = true;
+    }
   } catch (error) {
-    console.error('Firestore order create failed:', error);
+    if (error instanceof OrderIdConflictError) throw error;
+    console.error('Firestore order lookup failed:', error);
     throw toCloudOrderSyncError(error, 'mengirim pesanan');
+  }
+
+  const mediaDocMissing = async (mediaId: string): Promise<boolean> => {
+    if (!resumingExistingOrder) return true;
+    const snap = await getDoc(doc(db, 'orders', orderId, 'media', mediaId));
+    return !snap.exists();
+  };
+
+  if (!resumingExistingOrder) {
+    try {
+      await withTimeout(
+        setDoc(orderRef, {
+          orderCode,
+          packageId: input.pkg.id,
+          packageName: input.pkg.name.slice(0, 80),
+          frameId: input.frameId,
+          includesDoodle: input.pkg.includesDoodle,
+          wantsPrint: input.wantsPrint,
+          doodleNotes: sanitizedNotes,
+          totalAmount: Number(input.totalAmount),
+          paymentStatus: 'PENDING_VERIFICATION',
+          printStatus: input.wantsPrint ? 'QUEUED' : 'NOT_APPLICABLE',
+          workflowStatus: 'Waiting for Payment',
+          previewThumbUrl: thumbForDoc,
+          originalChunks: chunks.length,
+          finalChunks: 0,
+          doodleDone: false,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }),
+        ORDER_DOC_TIMEOUT_MS,
+        'Koneksi ke server kasir terlalu lambat atau terputus. Periksa Wi-Fi booth lalu tekan Coba Kirim Ulang ke Kasir. Foto kamu tetap aman.'
+      );
+    } catch (error) {
+      console.error('Firestore order create failed:', error);
+      throw toCloudOrderSyncError(error, 'mengirim pesanan');
+    }
   }
 
   try {
@@ -434,9 +519,10 @@ export async function createPhotoboothOrder(input: CreateOrderInput): Promise<st
 
       await withTimeout(
         Promise.all(
-          batchSlice.map((chunkData, offset) => {
+          batchSlice.map(async (chunkData, offset) => {
             const idx = start + offset;
-            return setDoc(doc(db, 'orders', orderId, 'media', `original_${idx}`), {
+            if (!(await mediaDocMissing(`original_${idx}`))) return;
+            await setDoc(doc(db, 'orders', orderId, 'media', `original_${idx}`), {
               kind: 'original',
               index: idx,
               totalChunks: chunks.length,
@@ -467,9 +553,10 @@ export async function createPhotoboothOrder(input: CreateOrderInput): Promise<st
 
       await withTimeout(
         Promise.all(
-          batchSlice.map((item, offset) => {
+          batchSlice.map(async (item, offset) => {
             const idx = start + offset;
-            return setDoc(doc(db, 'orders', orderId, 'media', `raw_${idx}`), {
+            if (!(await mediaDocMissing(`raw_${idx}`))) return;
+            await setDoc(doc(db, 'orders', orderId, 'media', `raw_${idx}`), {
               kind: 'original',
               index: idx,
               totalChunks: fittedRaws.length,
@@ -480,6 +567,28 @@ export async function createPhotoboothOrder(input: CreateOrderInput): Promise<st
         ),
         MEDIA_BATCH_TIMEOUT_MS,
         'Pengunggahan foto pose terputus. Periksa Wi-Fi lalu tekan Coba Kirim Ulang ke Kasir. Foto kamu tetap aman.'
+      );
+    }
+
+    // Final marker: tells the cashier every HD piece has arrived, so verification (which locks
+    // further booth writes) and Google Drive upload never start on a half-sent order.
+    assertDeviceOnline();
+    input.onProgress?.('Menyelesaikan pengiriman ke kasir...');
+    if (await mediaDocMissing(UPLOAD_DONE_DOC_ID)) {
+      await withTimeout(
+        setDoc(doc(db, 'orders', orderId, 'media', UPLOAD_DONE_DOC_ID), {
+          kind: 'original',
+          index: 0,
+          totalChunks: 1,
+          data: JSON.stringify({
+            v: 1,
+            originalChunks: chunks.length,
+            rawCount: fittedRaws.length,
+          }),
+          createdAt: serverTimestamp(),
+        }),
+        ORDER_DOC_TIMEOUT_MS,
+        'Koneksi terputus tepat di akhir pengiriman. Tekan Coba Kirim Ulang ke Kasir. Foto kamu tetap aman.'
       );
     }
   } catch (error) {
@@ -578,6 +687,7 @@ function parseGDriveMetaData(raw: unknown): OrderGDriveLinkInfo | null {
       folderId: parsed.folderId,
       folderUrl: parsed.folderUrl,
       fileCount: Number(parsed.fileCount) || 0,
+      ...(parsed.doodleUploaded ? { doodleUploaded: true } : {}),
     };
   } catch {
     return null;
@@ -666,6 +776,184 @@ export function subscribeOrderGDriveMeta(
       onData(null);
     }
   );
+}
+
+// ---------- Booth -> Firestore upload completeness ----------
+
+export interface OrderUploadStatus {
+  complete: boolean;
+  /** Legacy orders (sent before the upload_done marker existed) are judged by their chunks. */
+  legacy?: boolean;
+  originalChunksPresent: number;
+  originalChunksExpected: number;
+}
+
+function orderCreatedAtMs(order: PhotoboothOrder): number | null {
+  const raw = order.createdAt as { toMillis?: () => number; seconds?: number } | string | undefined;
+  if (!raw) return null;
+  if (typeof raw === 'string') {
+    const t = Date.parse(raw);
+    return Number.isNaN(t) ? null : t;
+  }
+  if (typeof raw.toMillis === 'function') return raw.toMillis();
+  if (typeof raw.seconds === 'number') return raw.seconds * 1000;
+  return null;
+}
+
+/** Checks whether the booth has finished sending every HD piece of this order. */
+export async function fetchOrderUploadStatus(order: PhotoboothOrder): Promise<OrderUploadStatus> {
+  const expected = Math.max(0, Number(order.originalChunks) || 0);
+  const doneSnap = await getDoc(doc(db, 'orders', order.id, 'media', UPLOAD_DONE_DOC_ID));
+  if (doneSnap.exists()) {
+    return { complete: true, originalChunksPresent: expected, originalChunksExpected: expected };
+  }
+
+  const snaps = await Promise.all(
+    Array.from({ length: expected }, (_, i) =>
+      getDoc(doc(db, 'orders', order.id, 'media', `original_${i}`))
+    )
+  );
+  const present = snaps.filter((sn) => sn.exists()).length;
+  const createdMs = orderCreatedAtMs(order);
+  // Booth versions before this fix never wrote the marker: accept them once all 4R chunks are in
+  // and the booth has had plenty of time to finish the raw poses.
+  const legacyComplete =
+    expected > 0 &&
+    present === expected &&
+    createdMs !== null &&
+    Date.now() - createdMs > 3 * 60_000;
+  return {
+    complete: legacyComplete,
+    legacy: legacyComplete || undefined,
+    originalChunksPresent: present,
+    originalChunksExpected: expected,
+  };
+}
+
+export function subscribeOrderUploadDone(
+  orderId: string,
+  onData: (done: boolean) => void
+): Unsubscribe {
+  return onSnapshot(
+    doc(db, 'orders', orderId, 'media', UPLOAD_DONE_DOC_ID),
+    (snap) => onData(snap.exists()),
+    () => onData(false)
+  );
+}
+
+// ---------- Orders still needing cashier work (not limited to the newest 25) ----------
+
+const ACTIVE_WORKFLOWS: WorkflowStatus[] = [
+  'Waiting for Doodle',
+  'In Progress',
+  'Doodle Completed',
+  'Ready to Print',
+];
+
+/**
+ * Pending payments plus verified orders still waiting for doodle/print, however old they are.
+ * Uses single-field filters only (no composite index needed); sorted on the client.
+ */
+export function subscribeActiveOrders(
+  onData: (orders: PhotoboothOrder[]) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  let pending: PhotoboothOrder[] = [];
+  let working: PhotoboothOrder[] = [];
+  const emit = () => {
+    const map = new Map<string, PhotoboothOrder>();
+    [...pending, ...working].forEach((o) => map.set(o.id, o));
+    onData(Array.from(map.values()));
+  };
+  const toOrders = (docs: { id: string; data: () => unknown }[]) =>
+    docs.map((d) => ({ id: d.id, ...(d.data() as Omit<PhotoboothOrder, 'id'>) }));
+
+  const unsubPending = onSnapshot(
+    query(collection(db, 'orders'), where('paymentStatus', '==', 'PENDING_VERIFICATION'), limit(100)),
+    (snap) => {
+      pending = toOrders(snap.docs);
+      emit();
+    },
+    (err) => onError?.(err)
+  );
+  const unsubWorking = onSnapshot(
+    query(collection(db, 'orders'), where('workflowStatus', 'in', ACTIVE_WORKFLOWS), limit(100)),
+    (snap) => {
+      working = toOrders(snap.docs).filter((o) => o.paymentStatus === 'VERIFIED');
+      emit();
+    },
+    (err) => onError?.(err)
+  );
+  return () => {
+    unsubPending();
+    unsubWorking();
+  };
+}
+
+// ---------- Google Drive upload lock (one uploader per order across all cashier devices) ----------
+
+const GDRIVE_LOCK_STALE_MS = 2 * 60_000;
+
+/**
+ * 'claimed' = this device may upload now; 'busy' = another cashier device is uploading it right now;
+ * 'error' = the lock could not be checked (network) - caller may still try, Drive de-duplicates by name.
+ */
+export async function claimGDriveUploadLock(
+  orderId: string,
+  ownerId: string
+): Promise<'claimed' | 'busy' | 'error'> {
+  const ref = doc(db, 'orders', orderId, 'media', GDRIVE_LOCK_DOC_ID);
+  try {
+    const ok = await runTransaction(db, async (tx) => {
+      const snap = await tx.get(ref);
+      if (snap.exists()) {
+        const data = snap.data() as { data?: string; createdAt?: { toMillis?: () => number } };
+        let owner = '';
+        try {
+          owner = (JSON.parse(data.data || '{}') as { owner?: string }).owner || '';
+        } catch {
+          owner = '';
+        }
+        const at = data.createdAt?.toMillis?.() ?? 0;
+        const fresh = Date.now() - at < GDRIVE_LOCK_STALE_MS;
+        if (fresh && owner && owner !== ownerId) return false;
+      }
+      tx.set(ref, {
+        kind: 'final',
+        index: 0,
+        totalChunks: 1,
+        data: JSON.stringify({ owner: ownerId }),
+        createdAt: serverTimestamp(),
+      });
+      return true;
+    });
+    return ok ? 'claimed' : 'busy';
+  } catch (err) {
+    console.warn('GDrive lock claim failed:', err);
+    return 'error';
+  }
+}
+
+export async function refreshGDriveUploadLock(orderId: string, ownerId: string): Promise<void> {
+  try {
+    await setDoc(doc(db, 'orders', orderId, 'media', GDRIVE_LOCK_DOC_ID), {
+      kind: 'final',
+      index: 0,
+      totalChunks: 1,
+      data: JSON.stringify({ owner: ownerId }),
+      createdAt: serverTimestamp(),
+    });
+  } catch {
+    // Best effort
+  }
+}
+
+export async function releaseGDriveUploadLock(orderId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'orders', orderId, 'media', GDRIVE_LOCK_DOC_ID));
+  } catch {
+    // Best effort
+  }
 }
 
 export async function verifyOrderPayment(order: PhotoboothOrder): Promise<void> {
@@ -870,7 +1158,9 @@ export async function purgeOrderCloudMedia(orderId: string): Promise<number> {
   try {
     const mediaCol = collection(db, 'orders', orderId, 'media');
     const snap = await getDocs(mediaCol);
-    const docsToDelete = snap.docs.filter((d) => d.id !== GDRIVE_META_DOC_ID);
+    const docsToDelete = snap.docs.filter(
+      (d) => d.id !== GDRIVE_META_DOC_ID && d.id !== UPLOAD_DONE_DOC_ID
+    );
     if (docsToDelete.length === 0) return 0;
 
     const batch = writeBatch(db);

@@ -58,6 +58,7 @@ import {
   type OrderGDriveLinkInfo,
 } from '../services/demoStore';
 import {
+  claimGDriveUploadLock,
   DEFAULT_ORDERS_PAGE_SIZE,
   deleteFrame,
   deletePackage,
@@ -66,29 +67,36 @@ import {
   fetchOrderMediaWithRetry,
   fetchOrderRawPhotos,
   fetchOrdersByDateRange,
+  fetchOrderUploadStatus,
   isOrderReadyForCloudMediaPurge,
   markOrderPrinted,
   purgeOrderCloudMedia,
+  refreshGDriveUploadLock,
   rejectOrderPayment,
+  releaseGDriveUploadLock,
   saveCloudGDriveConfig,
   saveFrame,
   saveOrderGDriveMeta,
   savePackage,
   saveStoreSettings,
   seedInitialCatalogIfEmpty,
+  subscribeActiveOrders,
   subscribeOrderGDriveMeta,
   subscribeOrders,
+  subscribeOrderUploadDone,
   updateOrderWorkflow,
   verifyOrderPayment,
 } from '../services/firestoreService';
 import {
   extractGoogleDriveFolderId,
   testGoogleAppsScriptConnection,
+  trashOrderDriveFolder,
   uploadDoodleToGoogleDrive,
   uploadOrderToGoogleDrive,
   validateAppsScriptWebAppUrl,
   type GDriveUploadProgress,
 } from '../services/googleDriveService';
+import { isFullResolution4R } from '../utils/canvasEngine';
 import type {
   AdminTab,
   DiscountType,
@@ -143,6 +151,33 @@ interface AdminDashboardProps {
   frames: PhotoFrame[];
   settings: StoreSettings;
   cloudGDriveConfig?: Pick<GoogleDriveConfig, 'webAppUrl' | 'rootFolderId'> | null;
+}
+
+interface DriveJobState {
+  status: 'uploading' | 'error' | 'busy-elsewhere';
+  progress?: GDriveUploadProgress | null;
+  error?: string;
+}
+
+class DriveBusyElsewhereError extends Error {}
+
+/** Auto Drive upload only touches recent orders (old ones may already be purged from Firestore). */
+const AUTO_DRIVE_MAX_AGE_MS = 12 * 60 * 60_000;
+
+function orderAgeMs(order: PhotoboothOrder): number | null {
+  const raw = order.createdAt as { toMillis?: () => number; seconds?: number } | string | undefined;
+  if (!raw) return null;
+  let t: number | null = null;
+  if (typeof raw === 'string') t = Date.parse(raw);
+  else if (typeof raw.toMillis === 'function') t = raw.toMillis();
+  else if (typeof raw.seconds === 'number') t = raw.seconds * 1000;
+  if (t === null || Number.isNaN(t)) return null;
+  return Date.now() - t;
+}
+
+function orderCreatedMs(order: PhotoboothOrder): number {
+  const age = orderAgeMs(order);
+  return age === null ? Date.now() : Date.now() - age;
 }
 
 const WORKFLOW_OPTIONS: WorkflowStatus[] = [
@@ -211,10 +246,25 @@ export function AdminDashboard({
     ok: boolean;
     message: string;
   } | null>(null);
-  const [uploadingGdriveOrderId, setUploadingGdriveOrderId] = useState<string | null>(null);
-  const [gdriveUploadProgress, setGdriveUploadProgress] = useState<GDriveUploadProgress | null>(null);
-  const [gdriveUploadError, setGdriveUploadError] = useState<string | null>(null);
   const [gdriveUploadWarning, setGdriveUploadWarning] = useState<string | null>(null);
+  // Google Drive jobs per order. Only this cashier/admin side uploads to Drive (never the booth).
+  const [driveJobs, setDriveJobs] = useState<Record<string, DriveJobState>>({});
+  const driveInFlightRef = useRef<Map<string, Promise<OrderGDriveLinkInfo | null>>>(new Map());
+  // Folder info of uploads finished in this tab (guards against re-uploading from a stale render)
+  const driveDoneRef = useRef<Map<string, OrderGDriveLinkInfo>>(new Map());
+  const driveRetryRef = useRef<Record<string, { failures: number; nextAt: number }>>({});
+  const driveOwnerIdRef = useRef(
+    `adm-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+  );
+  const drivePipelineBusyRef = useRef(false);
+  const [drivePipelineTick, setDrivePipelineTick] = useState(0);
+  // Orders still needing work (pending payment / doodle / print), independent of the 25-row page.
+  const [activeCloudOrders, setActiveCloudOrders] = useState<PhotoboothOrder[]>([]);
+  // orderId -> true once the booth finished sending every HD piece (upload_done marker).
+  const [uploadDoneMap, setUploadDoneMap] = useState<Record<string, boolean>>({});
+  const uploadStatusSubsRef = useRef<Map<string, () => void>>(new Map());
+  const legacyUploadCheckedRef = useRef<Set<string>>(new Set());
+  const [verifyingOrderIds, setVerifyingOrderIds] = useState<Record<string, boolean>>({});
   const [showAppsScriptGuide, setShowAppsScriptGuide] = useState(false);
   const [copiedAppsScript, setCopiedAppsScript] = useState(false);
   const [cloudCatalogSeeded, setCloudCatalogSeeded] = useState(false);
@@ -340,6 +390,18 @@ export function AdminDashboard({
       unsub();
     };
   }, [user, adminUsingCloud, cloudCatalogSeeded, orderFetchLimit, onCloudAccessDenied]);
+
+  useEffect(() => {
+    if (!user || !adminUsingCloud || !cloudCatalogSeeded) {
+      setActiveCloudOrders([]);
+      return;
+    }
+    const unsub = subscribeActiveOrders(
+      (list) => setActiveCloudOrders(list),
+      (err) => console.warn('Active orders subscription failed:', err)
+    );
+    return unsub;
+  }, [user, adminUsingCloud, cloudCatalogSeeded]);
 
   useEffect(() => {
     if (!user || !adminUsingCloud || !framesSynced || !cloudCatalogSeeded) return;
@@ -554,7 +616,7 @@ export function AdminDashboard({
       if (localMedia) {
         dataUrl =
           kind === 'final'
-            ? localMedia.doodleFinalPng || localMedia.fullCompositePng
+            ? localMedia.doodleFinalPng || null
             : localMedia.fullCompositePng;
       }
       if (!dataUrl && adminUsingCloud) {
@@ -566,6 +628,13 @@ export function AdminDashboard({
           order.gdriveFolderUrl
             ? `File 4R HD ${order.orderCode} sudah tersimpan di Google Drive. Klik tombol GDrive untuk mengunduh versi HD.`
             : `File 4R HD ${order.orderCode} belum selesai masuk ke server. Tunggu beberapa detik lalu coba lagi.`
+        );
+        return;
+      }
+
+      if (!(await isFullResolution4R(dataUrl))) {
+        showToast(
+          `File ${order.orderCode} yang tersimpan bukan resolusi HD 4R. Unduh dari folder Google Drive atau minta pelanggan foto ulang.`
         );
         return;
       }
@@ -591,8 +660,10 @@ export function AdminDashboard({
     }
   };
 
+  /** Loads the full-resolution files of an order. Never returns the 260px preview thumbnail. */
   const collectOrderMediaAssets = async (
-    targetOrder: PhotoboothOrder
+    targetOrder: PhotoboothOrder,
+    want: { main: boolean; doodle: boolean } = { main: true, doodle: true }
   ): Promise<{
     composite4RPng: string | null;
     doodle4RPng: string | null;
@@ -603,8 +674,14 @@ export function AdminDashboard({
     let doodle4RPng: string | null = localMedia?.doodleFinalPng || null;
     let rawPhotos: RawPhotoPayload[] = localMedia?.rawPhotos || [];
 
+    if (!want.main) {
+      composite4RPng = null;
+      rawPhotos = [];
+    }
+    if (!want.doodle) doodle4RPng = null;
+
     if (adminUsingCloud) {
-      if (!composite4RPng && targetOrder.originalChunks > 0) {
+      if (want.main && !composite4RPng && targetOrder.originalChunks > 0) {
         composite4RPng = await fetchOrderMediaWithRetry(
           targetOrder.id,
           'original',
@@ -613,21 +690,22 @@ export function AdminDashboard({
           900
         );
       }
-      if (!doodle4RPng && targetOrder.doodleDone && targetOrder.finalChunks > 0) {
+      if (want.doodle && !doodle4RPng && targetOrder.doodleDone && targetOrder.finalChunks > 0) {
         doodle4RPng = await fetchOrderMediaWithRetry(
           targetOrder.id,
           'final',
           targetOrder.finalChunks,
-          4,
-          800
+          6,
+          900
         );
       }
-      if (rawPhotos.length === 0) {
+      if (want.main && rawPhotos.length === 0) {
         rawPhotos = await fetchOrderRawPhotos(targetOrder.id);
       }
     }
 
-    // Never fall back to previewThumbUrl (260x387) when uploading or exporting 4R HD files
+    if (composite4RPng && !(await isFullResolution4R(composite4RPng))) composite4RPng = null;
+    if (doodle4RPng && !(await isFullResolution4R(doodle4RPng))) doodle4RPng = null;
     return { composite4RPng, doodle4RPng, rawPhotos };
   };
 
@@ -698,123 +776,229 @@ export function AdminDashboard({
     );
   };
 
-  const triggerUploadOrderToGdrive = async (
-    targetOrder: PhotoboothOrder,
-    forceReupload = false,
-    knownPendingFolderId?: string
-  ) => {
-    if (!effectiveGdriveConfig.webAppUrl) return;
+  const setDriveJob = (orderId: string, job: DriveJobState | null) => {
+    setDriveJobs((prev) => {
+      const next = { ...prev };
+      if (job) next[orderId] = job;
+      else delete next[orderId];
+      return next;
+    });
+  };
 
-    setUploadingGdriveOrderId(targetOrder.id);
-    setGdriveUploadProgress(null);
-    setGdriveUploadError(null);
-    setGdriveUploadWarning(null);
+  // Verified orders count as ready: verification itself now requires the HD upload to be complete.
+  const isOrderHdReady = (o: PhotoboothOrder): boolean =>
+    !adminUsingCloud || uploadDoneMap[o.id] === true || o.paymentStatus === 'VERIFIED';
+
+  const rejectedOrderIdsRef = useRef<Set<string>>(new Set());
+
+  /**
+   * The ONLY place that uploads to Google Drive. One job per order at a time (per device), plus a
+   * Firestore lock so two cashier devices never upload the same order simultaneously.
+   * - Main upload: HD 4R + raw poses (verified >= 1100x1600 px before sending).
+   * - Doodle upload: DOODLE-4R file once the doodle is saved.
+   */
+  const performDriveUpload = async (
+    targetOrder: PhotoboothOrder,
+    opts: { force?: boolean; doodleDataUrl?: string } = {}
+  ): Promise<OrderGDriveLinkInfo | null> => {
+    const cfg = effectiveGdriveConfig;
+    if (!cfg.webAppUrl) return null;
+    const force = Boolean(opts.force);
+
+    // Always read the freshest known link (localStorage + jobs finished in this tab), never a stale render
+    let meta: OrderGDriveLinkInfo | null =
+      driveDoneRef.current.get(targetOrder.id) ||
+      getOrderGDriveLinkMap()[targetOrder.id] ||
+      gdriveLinkMap[targetOrder.id] ||
+      null;
+    if (adminUsingCloud) {
+      const cloudMeta = await fetchOrderGDriveMeta(targetOrder.id);
+      if (cloudMeta) {
+        meta = cloudMeta;
+        applyResolvedGdriveInfo(targetOrder, cloudMeta);
+      }
+    }
+    const needsDoodle = (m: OrderGDriveLinkInfo | null) =>
+      targetOrder.doodleDone && (force || !m?.doodleUploaded);
+    const needsMain = (m: OrderGDriveLinkInfo | null) => force || !m?.folderUrl;
+    if (!needsMain(meta) && !needsDoodle(meta)) return meta;
+
+    const ownerId = driveOwnerIdRef.current;
+    let heartbeat: number | null = null;
+    if (adminUsingCloud) {
+      const claimed = await claimGDriveUploadLock(targetOrder.id, ownerId);
+      if (claimed === 'busy') {
+        throw new DriveBusyElsewhereError(
+          'Pesanan ini sedang diupload ke Google Drive dari perangkat kasir lain. QR akan muncul otomatis setelah selesai.'
+        );
+      }
+      heartbeat = window.setInterval(() => {
+        void refreshGDriveUploadLock(targetOrder.id, ownerId);
+      }, 30_000);
+    }
+
     try {
-      let existingFolderId =
-        knownPendingFolderId ||
+      if (adminUsingCloud && !force) {
+        // Another device may have finished while we were waiting for the lock
+        const latest = await fetchOrderGDriveMeta(targetOrder.id);
+        if (latest) {
+          meta = latest;
+          applyResolvedGdriveInfo(targetOrder, latest);
+          if (!needsMain(meta) && !needsDoodle(meta)) return meta;
+        }
+      }
+
+      let folderId =
+        meta?.folderId ||
         targetOrder.gdriveFolderId ||
         gdriveLinkMap[targetOrder.id]?.folderId ||
         undefined;
-
-      // If Booth started uploading in background during package selection, reuse or await it before re-uploading
-      if (adminUsingCloud && !forceReupload) {
-        const cloudMeta = await fetchOrderGDriveMeta(targetOrder.id);
-        if (cloudMeta?.folderUrl) {
-          applyResolvedGdriveInfo(targetOrder, cloudMeta);
-          void maybeAutoPurgeOrderCloudMedia(targetOrder, cloudMeta.folderUrl);
-          showToast(`Folder Google Drive siap (${targetOrder.orderCode}).`);
-          return;
-        }
-
-        if (!knownPendingFolderId) {
-          const pendingMeta = await fetchOrderGDrivePending(targetOrder.id);
-          if (pendingMeta?.folderId) {
-            existingFolderId = existingFolderId || pendingMeta.folderId;
-            const completedFromBooth = await new Promise<OrderGDriveLinkInfo | null>((resolve) => {
-              let settled = false;
-              let unsub: (() => void) | undefined;
-              const timer = window.setTimeout(() => {
-                if (settled) return;
-                settled = true;
-                unsub?.();
-                resolve(null);
-              }, 5000);
-              unsub = subscribeOrderGDriveMeta(targetOrder.id, (meta) => {
-                if (!meta || settled) return;
-                settled = true;
-                window.clearTimeout(timer);
-                unsub?.();
-                resolve(meta);
-              });
-            });
-            if (completedFromBooth?.folderUrl) {
-              applyResolvedGdriveInfo(targetOrder, completedFromBooth);
-              void maybeAutoPurgeOrderCloudMedia(targetOrder, completedFromBooth.folderUrl);
-              showToast(`Folder Google Drive selesai diunggah dari Booth (${targetOrder.orderCode}).`);
-              return;
-            }
-          }
-        }
+      if (!folderId && adminUsingCloud) {
+        folderId = (await fetchOrderGDrivePending(targetOrder.id))?.folderId || undefined;
       }
 
-      const { composite4RPng, doodle4RPng, rawPhotos } =
-        await collectOrderMediaAssets(targetOrder);
-      const effectiveComposite = targetOrder.doodleDone
-        ? doodle4RPng || composite4RPng
-        : composite4RPng;
+      const media = await collectOrderMediaAssets(targetOrder, {
+        main: needsMain(meta),
+        doodle: needsDoodle(meta) && !opts.doodleDataUrl,
+      });
+      let info: OrderGDriveLinkInfo | null = meta;
 
-      if (!effectiveComposite) {
-        if (targetOrder.gdriveFolderUrl) {
-          throw new Error(
-            'File 4R HD tidak ditemukan di cache Firestore (mungkin sudah dibersihkan). Folder Google Drive tetap aman dan tidak ditimpa thumbnail.'
+      const persistInfo = async (next: OrderGDriveLinkInfo) => {
+        info = next;
+        driveDoneRef.current.set(targetOrder.id, next);
+        applyResolvedGdriveInfo(targetOrder, next);
+        if (adminUsingCloud) {
+          await saveOrderGDriveMeta(targetOrder.id, next).catch((err) =>
+            console.warn('Cloud GDrive link sync failed:', err)
           );
         }
-        throw new Error(
-          'File 4R HD belum selesai masuk dari Booth ke server. Tunggu 3 detik lalu tekan Coba Upload ke GDrive.'
-        );
-      }
-
-      const uploaded = await uploadOrderToGoogleDrive(
-        effectiveGdriveConfig,
-        targetOrder,
-        effectiveComposite,
-        rawPhotos,
-        existingFolderId,
-        (progress) => setGdriveUploadProgress(progress)
-      );
-
-      const gdriveInfo: OrderGDriveLinkInfo = {
-        folderId: uploaded.folderId,
-        folderUrl: uploaded.folderUrl,
-        fileCount: uploaded.fileCount,
       };
-      applyResolvedGdriveInfo(targetOrder, gdriveInfo);
 
-      if (adminUsingCloud) {
-        try {
-          await saveOrderGDriveMeta(targetOrder.id, gdriveInfo);
-          await maybeAutoPurgeOrderCloudMedia(targetOrder, gdriveInfo.folderUrl);
-        } catch (metaErr) {
-          console.warn('Cloud GDrive link sync skipped/failed:', metaErr);
+      if (needsMain(meta)) {
+        if (!media.composite4RPng) {
+          throw new Error(
+            adminUsingCloud && !isOrderHdReady(targetOrder)
+              ? 'Foto HD masih dikirim dari booth. Upload Google Drive otomatis jalan setelah lengkap.'
+              : 'File 4R HD tidak ditemukan di server (mungkin cache sudah dibersihkan). Upload dibatalkan supaya versi preview tidak masuk ke Google Drive.'
+          );
         }
+        setDriveJob(targetOrder.id, { status: 'uploading', progress: null });
+        const uploaded = await uploadOrderToGoogleDrive(
+          cfg,
+          targetOrder,
+          media.composite4RPng,
+          media.rawPhotos,
+          folderId,
+          (progress) => setDriveJob(targetOrder.id, { status: 'uploading', progress }),
+          (folder) => {
+            folderId = folder.folderId;
+            if (adminUsingCloud) {
+              // Remember the folder right away so a retry from any device reuses it (no duplicates)
+              void saveOrderGDriveMeta(
+                targetOrder.id,
+                { folderId: folder.folderId, folderUrl: folder.folderUrl, fileCount: 0 },
+                { kind: 'final', docId: 'gdrive_pending' }
+              ).catch(() => {});
+            }
+          }
+        );
+        if (uploaded.sharingWarning) setGdriveUploadWarning(uploaded.sharingWarning);
+        folderId = uploaded.folderId;
+        if (rejectedOrderIdsRef.current.has(targetOrder.id)) {
+          // Rejected while uploading: don't leave the unpaid photos behind a public link
+          void trashOrderDriveFolder(cfg, targetOrder, uploaded.folderId);
+          throw new Error('Pesanan ditolak saat upload; folder Google Drive dibuang ke Sampah.');
+        }
+        await persistInfo({
+          folderId: uploaded.folderId,
+          folderUrl: uploaded.folderUrl,
+          fileCount: uploaded.fileCount,
+          ...(meta?.doodleUploaded && !force ? { doodleUploaded: true } : {}),
+        });
       }
 
-      if (uploaded.sharingWarning) {
-        setGdriveUploadWarning(uploaded.sharingWarning);
+      const current = info as OrderGDriveLinkInfo | null;
+      if (needsDoodle(current)) {
+        const doodleUrl =
+          opts.doodleDataUrl && (await isFullResolution4R(opts.doodleDataUrl))
+            ? opts.doodleDataUrl
+            : media.doodle4RPng;
+        if (!doodleUrl) {
+          throw new Error(
+            'File doodle HD belum tersedia di server. Buka Studio Doodle lalu simpan ulang doodle-nya.'
+          );
+        }
+        setDriveJob(targetOrder.id, {
+          status: 'uploading',
+          progress: { uploadedFiles: 0, totalFiles: 1 },
+        });
+        const res = await uploadDoodleToGoogleDrive(cfg, targetOrder, folderId, doodleUrl);
+        await persistInfo({
+          folderId: res.folderId,
+          folderUrl: res.folderUrl,
+          fileCount: res.fileCount,
+          doodleUploaded: true,
+        });
       }
 
-      showToast(
-        `${uploaded.fileCount} file (mentah + 4R) terunggah ke Google Drive (${targetOrder.orderCode}).`
-      );
-    } catch (err) {
-      const msg =
-        err instanceof Error ? err.message : 'Gagal mengupload foto ke Google Drive.';
-      setGdriveUploadError(msg);
-      showToast(`Upload Google Drive gagal: ${msg}`);
+      return info;
     } finally {
-      setUploadingGdriveOrderId(null);
-      setGdriveUploadProgress(null);
+      if (heartbeat !== null) window.clearInterval(heartbeat);
+      if (adminUsingCloud) void releaseGDriveUploadLock(targetOrder.id);
     }
+  };
+
+  /** Runs (or joins) the Drive job of an order and keeps per-order UI state in sync. */
+  const runDriveJob = (
+    targetOrder: PhotoboothOrder,
+    opts: { force?: boolean; doodleDataUrl?: string; silent?: boolean } = {}
+  ): Promise<OrderGDriveLinkInfo | null> => {
+    const existing = driveInFlightRef.current.get(targetOrder.id);
+    if (existing) {
+      if (!opts.force && !opts.doodleDataUrl) return existing;
+      // A forced re-upload / new doodle waits for the running job, then runs again
+      return existing.catch(() => null).then(() => runDriveJob(targetOrder, opts));
+    }
+
+    const job = (async () => {
+      console.info('[GDrive] upload start', targetOrder.orderCode, opts.force ? '(ulang)' : '');
+      setDriveJob(targetOrder.id, { status: 'uploading', progress: null });
+      try {
+        const info = await performDriveUpload(targetOrder, opts);
+        setDriveJob(targetOrder.id, null);
+        delete driveRetryRef.current[targetOrder.id];
+        if (info?.folderUrl && !opts.silent) {
+          showToast(`Google Drive siap untuk ${targetOrder.orderCode}.`);
+        }
+        return info;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Gagal mengupload foto ke Google Drive.';
+        if (err instanceof DriveBusyElsewhereError) {
+          setDriveJob(targetOrder.id, { status: 'busy-elsewhere', error: msg });
+        } else {
+          setDriveJob(targetOrder.id, { status: 'error', error: msg });
+          if (!opts.silent) showToast(`Upload Google Drive gagal (${targetOrder.orderCode}): ${msg}`);
+        }
+        const prev = driveRetryRef.current[targetOrder.id];
+        const failures = (prev?.failures || 0) + 1;
+        driveRetryRef.current[targetOrder.id] = {
+          failures,
+          nextAt: Date.now() + Math.min(5 * 60_000, 20_000 * 2 ** (failures - 1)),
+        };
+        throw err;
+      } finally {
+        driveInFlightRef.current.delete(targetOrder.id);
+        setDrivePipelineTick((n) => n + 1);
+      }
+    })();
+    driveInFlightRef.current.set(targetOrder.id, job);
+    return job;
+  };
+
+  const triggerUploadOrderToGdrive = (targetOrder: PhotoboothOrder, forceReupload = false) => {
+    if (!effectiveGdriveConfig.webAppUrl) return;
+    delete driveRetryRef.current[targetOrder.id];
+    void runDriveJob(targetOrder, { force: forceReupload }).catch(() => {});
   };
 
   const openOrderQrModal = (order: PhotoboothOrder) => {
@@ -828,142 +1012,93 @@ export function AdminDashboard({
         }
       : order;
 
-    setGdriveUploadError(null);
     setGdriveUploadWarning(null);
-    setGdriveUploadProgress(null);
+    setActiveQrOrder(enrichedOrder);
 
     const hasFolder = Boolean(enrichedOrder.gdriveFolderUrl?.trim());
-    if (!hasFolder && effectiveGdriveConfig.webAppUrl) {
-      setUploadingGdriveOrderId(enrichedOrder.id);
-      setActiveQrOrder(enrichedOrder);
-      void triggerUploadOrderToGdrive(enrichedOrder);
-      return;
+    const needsDoodle = enrichedOrder.doodleDone && !cached?.doodleUploaded;
+    if ((!hasFolder || needsDoodle) && effectiveGdriveConfig.webAppUrl && isOrderHdReady(enrichedOrder)) {
+      triggerUploadOrderToGdrive(enrichedOrder);
     }
-
-    setActiveQrOrder(enrichedOrder);
   };
 
   const handleVerifyAndOpenQr = async (order: PhotoboothOrder) => {
+    if (verifyingOrderIds[order.id]) return; // double-tap guard
+    setVerifyingOrderIds((prev) => ({ ...prev, [order.id]: true }));
     try {
+      if (adminUsingCloud && !uploadDoneMap[order.id]) {
+        // Verifying locks further booth writes (Firestore rules), so the HD files must be complete first.
+        const status = await fetchOrderUploadStatus(order);
+        if (status.complete) {
+          setUploadDoneMap((prev) => ({ ...prev, [order.id]: true }));
+        } else {
+          const allOriginals =
+            status.originalChunksExpected > 0 &&
+            status.originalChunksPresent === status.originalChunksExpected;
+          const proceed =
+            allOriginals &&
+            window.confirm(
+              `Foto 4R ${order.orderCode} sudah lengkap, tetapi foto pose mentah mungkin belum semua terkirim dari booth.\n\nVerifikasi sekarang? (Pose yang belum terkirim tidak akan masuk ke Google Drive.)`
+            );
+          if (!proceed) {
+            if (!allOriginals) {
+              showToast(
+                `Foto HD ${order.orderCode} masih dikirim dari booth (${status.originalChunksPresent}/${status.originalChunksExpected}). Tunggu tanda "Foto HD lengkap", lalu verifikasi. Jika lama, cek layar iPad booth.`
+              );
+            }
+            return;
+          }
+        }
+      }
+
       const nextWorkflow: WorkflowStatus = order.includesDoodle
         ? 'Waiting for Doodle'
         : order.wantsPrint
           ? 'Ready to Print'
           : 'Ready for Download';
 
-      const cached = gdriveLinkMap[order.id];
-      let resolvedFolderInfo: OrderGDriveLinkInfo | null =
-        order.gdriveFolderUrl
-          ? {
-              folderId: order.gdriveFolderId || cached?.folderId || '',
-              folderUrl: order.gdriveFolderUrl,
-              fileCount: order.gdriveUploadedCount ?? cached?.fileCount ?? 0,
-            }
-          : cached?.folderUrl
-            ? cached
-            : null;
-
-      const verifiedOrder: PhotoboothOrder = {
-        ...order,
-        paymentStatus: 'VERIFIED',
-        workflowStatus: nextWorkflow,
-        ...(resolvedFolderInfo
-          ? {
-              gdriveFolderId: resolvedFolderInfo.folderId,
-              gdriveFolderUrl: resolvedFolderInfo.folderUrl,
-              gdriveUploadedCount: resolvedFolderInfo.fileCount,
-            }
-          : {}),
-      };
-
-      const shouldAutoUploadGdrive = Boolean(
-        !resolvedFolderInfo?.folderUrl && effectiveGdriveConfig.webAppUrl
-      );
-
-      setGdriveUploadError(null);
-      setGdriveUploadWarning(null);
-      setGdriveUploadProgress(null);
-      if (shouldAutoUploadGdrive) {
-        setUploadingGdriveOrderId(verifiedOrder.id);
-      }
-      setActiveQrOrder(verifiedOrder);
-
-      let pendingFolderId: string | undefined;
-      if (adminUsingCloud && !resolvedFolderInfo?.folderUrl) {
-        // Check if Booth already finished or is mid-upload BEFORE flipping status to VERIFIED
-        // (Firestore rules allow Booth to write gdrive_meta while status is PENDING_VERIFICATION)
-        const existingCloudMeta = await fetchOrderGDriveMeta(order.id);
-        if (existingCloudMeta?.folderUrl) {
-          resolvedFolderInfo = existingCloudMeta;
-        } else {
-          const pendingMeta = await fetchOrderGDrivePending(order.id);
-          if (pendingMeta?.folderId) {
-            pendingFolderId = pendingMeta.folderId;
-            const boothDone = await new Promise<OrderGDriveLinkInfo | null>((resolve) => {
-              let settled = false;
-              let unsub: (() => void) | undefined;
-              const timer = window.setTimeout(() => {
-                if (settled) return;
-                settled = true;
-                unsub?.();
-                resolve(null);
-              }, 4500);
-              unsub = subscribeOrderGDriveMeta(order.id, (meta) => {
-                if (!meta || settled) return;
-                settled = true;
-                window.clearTimeout(timer);
-                unsub?.();
-                resolve(meta);
-              });
-            });
-            if (boothDone?.folderUrl) {
-              resolvedFolderInfo = boothDone;
-            }
-          }
-        }
-
-        // Wait until Booth finishes uploading all HD original_* chunks BEFORE flipping status to VERIFIED
-        // so Firestore rules do not prematurely reject in-flight Booth media chunk writes.
-        if (!resolvedFolderInfo?.folderUrl && order.originalChunks > 0) {
-          await fetchOrderMediaWithRetry(order.id, 'original', order.originalChunks, 6, 850);
-        }
-      }
-
       updateDemoOrder(order.id, {
         paymentStatus: 'VERIFIED',
         workflowStatus: nextWorkflow,
       });
-
       if (adminUsingCloud) {
         await verifyOrderPayment(order);
       }
-
       showToast(`Pesanan ${order.orderCode} terverifikasi.`);
 
-      if (resolvedFolderInfo?.folderUrl) {
-        applyResolvedGdriveInfo(verifiedOrder, resolvedFolderInfo);
-        setUploadingGdriveOrderId((cur) => (cur === verifiedOrder.id ? null : cur));
-        void maybeAutoPurgeOrderCloudMedia(verifiedOrder, resolvedFolderInfo.folderUrl);
-      } else if (effectiveGdriveConfig.webAppUrl) {
-        void triggerUploadOrderToGdrive(verifiedOrder, false, pendingFolderId);
-      } else {
-        setUploadingGdriveOrderId((cur) => (cur === verifiedOrder.id ? null : cur));
-      }
-    } catch {
-      setUploadingGdriveOrderId((cur) => (cur === order.id ? null : cur));
-      showToast(`Gagal memverifikasi pesanan ${order.orderCode}.`);
+      openOrderQrModal({
+        ...order,
+        paymentStatus: 'VERIFIED',
+        workflowStatus: nextWorkflow,
+      });
+    } catch (err) {
+      console.error('Verify failed:', err);
+      showToast(`Gagal memverifikasi pesanan ${order.orderCode}. Periksa Wi-Fi lalu coba lagi.`);
+    } finally {
+      setVerifyingOrderIds((prev) => {
+        const next = { ...prev };
+        delete next[order.id];
+        return next;
+      });
     }
   };
 
   const handleRejectOrder = async (order: PhotoboothOrder) => {
+    if (verifyingOrderIds[order.id]) return;
+    rejectedOrderIdsRef.current.add(order.id);
     try {
       updateDemoOrder(order.id, {
         paymentStatus: 'REJECTED',
-        workflowStatus: 'Completed',
+        workflowStatus: 'Payment Rejected',
       });
       if (adminUsingCloud) {
         await rejectOrderPayment(order.id);
         void purgeOrderCloudMedia(order.id);
+      }
+      const folderId = order.gdriveFolderId || gdriveLinkMap[order.id]?.folderId;
+      if (folderId && effectiveGdriveConfig.webAppUrl) {
+        // Pre-uploaded photos of an unpaid order should not stay behind a public link
+        void trashOrderDriveFolder(effectiveGdriveConfig, order, folderId);
       }
       showToast(`Pesanan ${order.orderCode} ditolak.`);
     } catch {
@@ -1367,11 +1502,127 @@ export function AdminDashboard({
       };
     });
 
-  const rawBaseOrders = adminUsingCloud ? cloudOrders : demoOrders.slice(0, orderFetchLimit);
+  const rawBaseOrders = useMemo(() => {
+    if (!adminUsingCloud) return demoOrders.slice(0, orderFetchLimit);
+    if (activeCloudOrders.length === 0) return cloudOrders;
+    // Merge the newest page with every order that still needs work, so older pending/doodle/print
+    // orders never silently drop out of the queues on a busy day.
+    const map = new Map<string, PhotoboothOrder>();
+    activeCloudOrders.forEach((o) => map.set(o.id, o));
+    cloudOrders.forEach((o) => map.set(o.id, o));
+    return Array.from(map.values()).sort((a, b) => orderCreatedMs(b) - orderCreatedMs(a));
+  }, [adminUsingCloud, demoOrders, orderFetchLimit, activeCloudOrders, cloudOrders]);
   const orders = useMemo(
     () => enrichWithGdrive(rawBaseOrders),
     [rawBaseOrders, gdriveLinkMap]
   );
+
+  // Watch the booth's "upload_done" marker for orders that still need it.
+  useEffect(() => {
+    const subs = uploadStatusSubsRef.current;
+    if (!adminUsingCloud) {
+      subs.forEach((unsub) => unsub());
+      subs.clear();
+      return;
+    }
+    const wanted = new Set(
+      orders
+        .filter(
+          (o) =>
+            uploadDoneMap[o.id] !== true &&
+            (o.paymentStatus === 'PENDING_VERIFICATION' ||
+              (o.paymentStatus === 'VERIFIED' &&
+                !o.gdriveFolderUrl &&
+                (orderAgeMs(o) ?? 0) < AUTO_DRIVE_MAX_AGE_MS))
+        )
+        .map((o) => o.id)
+    );
+    subs.forEach((unsub, id) => {
+      if (!wanted.has(id)) {
+        unsub();
+        subs.delete(id);
+      }
+    });
+    wanted.forEach((id) => {
+      if (subs.has(id)) return;
+      const unsub = subscribeOrderUploadDone(id, (done) => {
+        if (done) {
+          setUploadDoneMap((prev) => (prev[id] ? prev : { ...prev, [id]: true }));
+          return;
+        }
+        // Orders sent by an older booth version never get the marker: check their chunks once
+        const ord = orders.find((o) => o.id === id);
+        if (!ord || legacyUploadCheckedRef.current.has(id)) return;
+        if ((orderAgeMs(ord) ?? 0) < 3 * 60_000) return;
+        legacyUploadCheckedRef.current.add(id);
+        void fetchOrderUploadStatus(ord)
+          .then((st) => {
+            if (st.complete) setUploadDoneMap((prev) => ({ ...prev, [id]: true }));
+          })
+          .catch(() => {});
+      });
+      subs.set(id, unsub);
+    });
+  }, [adminUsingCloud, orders, uploadDoneMap]);
+
+  useEffect(() => {
+    const subs = uploadStatusSubsRef.current;
+    return () => {
+      subs.forEach((unsub) => unsub());
+      subs.clear();
+    };
+  }, []);
+
+  // Legacy orders (older booth version) that were < 3 min old when first seen: re-check periodically.
+  useEffect(() => {
+    if (!adminUsingCloud) return;
+    const timer = window.setInterval(() => {
+      orders.forEach((o) => {
+        if (uploadDoneMap[o.id] || o.paymentStatus !== 'PENDING_VERIFICATION') return;
+        if (legacyUploadCheckedRef.current.has(o.id)) return;
+        if ((orderAgeMs(o) ?? 0) < 3 * 60_000) return;
+        legacyUploadCheckedRef.current.add(o.id);
+        void fetchOrderUploadStatus(o)
+          .then((st) => {
+            if (st.complete) setUploadDoneMap((prev) => ({ ...prev, [o.id]: true }));
+          })
+          .catch(() => {});
+      });
+      setDrivePipelineTick((n) => n + 1);
+    }, 20_000);
+    return () => window.clearInterval(timer);
+  }, [adminUsingCloud, orders, uploadDoneMap]);
+
+  // Auto Google Drive pipeline: as soon as an order's HD files are complete, upload them (even
+  // before payment is verified) so the QR is ready the moment the cashier verifies. One at a time.
+  useEffect(() => {
+    if (!effectiveGdriveConfig.webAppUrl) return;
+    if (drivePipelineBusyRef.current) return;
+    const now = Date.now();
+    const next = orders.find((o) => {
+      if (o.paymentStatus === 'REJECTED') return false;
+      if (!isOrderHdReady(o)) return false;
+      const age = orderAgeMs(o);
+      if (age !== null && age > AUTO_DRIVE_MAX_AGE_MS) return false;
+      if (driveInFlightRef.current.has(o.id)) return false;
+      const retry = driveRetryRef.current[o.id];
+      if (retry && (retry.nextAt > now || retry.failures >= 6)) return false;
+      const link = driveDoneRef.current.get(o.id) || gdriveLinkMap[o.id];
+      const hasFolder = Boolean(o.gdriveFolderUrl || link?.folderUrl);
+      const needsDoodle = o.doodleDone && o.paymentStatus === 'VERIFIED' && !link?.doodleUploaded;
+      return !hasFolder || needsDoodle;
+    });
+    if (!next) return;
+
+    drivePipelineBusyRef.current = true;
+    void runDriveJob(next, { silent: true })
+      .catch(() => {})
+      .finally(() => {
+        drivePipelineBusyRef.current = false;
+        setDrivePipelineTick((n) => n + 1);
+      });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [orders, uploadDoneMap, gdriveLinkMap, drivePipelineTick, effectiveGdriveConfig.webAppUrl]);
 
   const hasMoreOrders = adminUsingCloud
     ? cloudOrders.length >= orderFetchLimit
@@ -1562,6 +1813,76 @@ export function AdminDashboard({
     (o) => o.paymentStatus === 'VERIFIED' && o.wantsPrint
   );
 
+  const renderHdChip = (o: PhotoboothOrder) => {
+    if (!adminUsingCloud || o.paymentStatus !== 'PENDING_VERIFICATION') return null;
+    return isOrderHdReady(o) ? (
+      <span className="px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-900 border border-[#3A231E]/60 text-[10px] font-display font-bold inline-flex items-center gap-1">
+        <CheckCircle2 className="w-3 h-3" aria-hidden="true" />
+        <span>Foto HD lengkap</span>
+      </span>
+    ) : (
+      <span
+        className="px-2 py-0.5 rounded-md bg-amber-100 text-amber-950 border border-[#3A231E]/60 text-[10px] font-display font-bold inline-flex items-center gap-1"
+        title="Booth masih mengirim file HD. Verifikasi setelah tanda ini berubah hijau."
+      >
+        <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+        <span>Foto HD dikirim...</span>
+      </span>
+    );
+  };
+
+  const renderDriveChip = (o: PhotoboothOrder) => {
+    if (!effectiveGdriveConfig.webAppUrl) return null;
+    const job = driveJobs[o.id];
+    const link = gdriveLinkMap[o.id];
+    const folderUrl = o.gdriveFolderUrl || link?.folderUrl;
+    if (job?.status === 'uploading' || job?.status === 'busy-elsewhere') {
+      const p = job.progress;
+      return (
+        <span className="px-2 py-0.5 rounded-md bg-sky-100 text-sky-950 border border-[#3A231E]/60 text-[10px] font-display font-bold inline-flex items-center gap-1 tabular-nums">
+          <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+          <span>
+            {job.status === 'busy-elsewhere'
+              ? 'GDrive (perangkat lain)'
+              : p && p.totalFiles > 0
+                ? `GDrive ${Math.min(p.uploadedFiles + 1, p.totalFiles)}/${p.totalFiles}`
+                : 'GDrive...'}
+          </span>
+        </span>
+      );
+    }
+    if (job?.status === 'error') {
+      return (
+        <button
+          type="button"
+          onClick={() => triggerUploadOrderToGdrive(o)}
+          title={job.error}
+          className="px-2 py-0.5 rounded-md bg-rose-100 text-rose-900 border border-[#3A231E]/60 text-[10px] font-display font-bold inline-flex items-center gap-1 cursor-pointer"
+        >
+          <AlertTriangle className="w-3 h-3" aria-hidden="true" />
+          <span>GDrive gagal - ulangi</span>
+        </button>
+      );
+    }
+    if (folderUrl) {
+      return (
+        <a
+          href={folderUrl}
+          target="_blank"
+          rel="noreferrer"
+          className="px-2 py-0.5 rounded bg-emerald-100 border border-[#3A231E]/50 text-[10px] font-display font-bold text-emerald-900 inline-flex items-center gap-1 hover:bg-emerald-200"
+          title="Buka folder Google Drive pesanan ini"
+        >
+          <FolderOpen className="w-3 h-3" aria-hidden="true" />
+          <span>
+            GDrive{o.includesDoodle ? (link?.doodleUploaded ? ' +Doodle' : o.doodleDone ? ' (doodle menyusul)' : '') : ''}
+          </span>
+        </a>
+      );
+    }
+    return null;
+  };
+
   const tabs: { id: AdminTab; label: string }[] = [
     { id: 'orders', label: pendingCount > 0 ? `Orders (${pendingCount})` : 'Orders' },
     { id: 'doodle', label: 'Doodle Queue & Upload' },
@@ -1708,12 +2029,8 @@ export function AdminDashboard({
                     <span className="px-2.5 py-0.5 rounded-md bg-[#6D1D3A] text-[#FDF7EE] border border-[#3A231E] text-[10px] font-display font-bold uppercase tracking-wide">
                       Terbaru dari Booth
                     </span>
-                    {latestPendingOrder.gdriveFolderUrl && (
-                      <span className="px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-900 border border-[#3A231E] text-[10px] font-display font-bold inline-flex items-center gap-1">
-                        <FolderOpen className="w-3 h-3" aria-hidden="true" />
-                        <span>GDrive Siap</span>
-                      </span>
-                    )}
+                    {renderHdChip(latestPendingOrder)}
+                    {renderDriveChip(latestPendingOrder)}
                     <span className="text-xs font-mono-tabular text-[#61433B]">
                       {formatOrderTime(latestPendingOrder.createdAt)} | Ref {latestPendingOrder.orderCode}
                     </span>
@@ -1756,9 +2073,22 @@ export function AdminDashboard({
                 <button
                   type="button"
                   onClick={() => void handleVerifyAndOpenQr(latestPendingOrder)}
-                  className="whoops-btn whoops-btn-primary px-4 py-2.5 text-xs sm:text-sm cursor-pointer"
+                  disabled={Boolean(verifyingOrderIds[latestPendingOrder.id])}
+                  title={
+                    isOrderHdReady(latestPendingOrder)
+                      ? 'Verifikasi pembayaran lalu tampilkan QR'
+                      : 'Foto HD masih dikirim dari booth'
+                  }
+                  className={`whoops-btn px-4 py-2.5 text-xs sm:text-sm cursor-pointer disabled:opacity-60 inline-flex items-center gap-1.5 ${
+                    isOrderHdReady(latestPendingOrder) ? 'whoops-btn-primary' : 'whoops-btn-ghost'
+                  }`}
                 >
-                  VERIFIKASI &amp; BUKA QR
+                  {verifyingOrderIds[latestPendingOrder.id] ? (
+                    <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                  ) : null}
+                  {isOrderHdReady(latestPendingOrder)
+                    ? 'VERIFIKASI & BUKA QR'
+                    : 'MENUNGGU FOTO HD...'}
                 </button>
                 <button
                   type="button"
@@ -2119,12 +2449,16 @@ export function AdminDashboard({
                       <td className="py-3 px-4 text-right whitespace-nowrap">
                         {o.paymentStatus === 'PENDING_VERIFICATION' ? (
                           <div className="inline-flex items-center gap-1.5">
+                            {renderHdChip(o)}
                             <button
                               type="button"
                               onClick={() => void handleVerifyAndOpenQr(o)}
-                              className="whoops-btn whoops-btn-primary whoops-btn-compact px-2.5 py-1 text-[11px] cursor-pointer"
+                              disabled={Boolean(verifyingOrderIds[o.id])}
+                              className={`whoops-btn whoops-btn-compact px-2.5 py-1 text-[11px] cursor-pointer disabled:opacity-60 ${
+                                isOrderHdReady(o) ? 'whoops-btn-primary' : 'whoops-btn-ghost'
+                              }`}
                             >
-                              VERIFIKASI
+                              {verifyingOrderIds[o.id] ? '...' : 'VERIFIKASI'}
                             </button>
                             <button
                               type="button"
@@ -2136,18 +2470,7 @@ export function AdminDashboard({
                           </div>
                         ) : o.paymentStatus === 'VERIFIED' ? (
                           <div className="inline-flex items-center gap-1.5">
-                            {o.gdriveFolderUrl && (
-                              <a
-                                href={o.gdriveFolderUrl}
-                                target="_blank"
-                                rel="noreferrer"
-                                className="px-2 py-0.5 rounded bg-emerald-100 border border-[#3A231E]/50 text-[10px] font-display font-bold text-emerald-900 inline-flex items-center gap-1 hover:bg-emerald-200"
-                                title="Buka folder Google Drive pesanan ini"
-                              >
-                                <FolderOpen className="w-3 h-3" aria-hidden="true" />
-                                <span>GDrive</span>
-                              </a>
-                            )}
+                            {renderDriveChip(o)}
                             <button
                               type="button"
                               disabled={downloadingOrderId === o.id}
@@ -2305,6 +2628,8 @@ export function AdminDashboard({
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
               {printOrders.map((o) => {
                 const mediaKind = o.doodleDone && o.finalChunks > 0 ? 'final' : 'original';
+                // A doodle order must not be printed before the doodle is finished (it would print without doodle)
+                const waitingDoodle = o.includesDoodle && !o.doodleDone;
                 return (
                   <div key={o.id} className="whoops-card p-4 text-center flex flex-col justify-between gap-3">
                     <div>
@@ -2344,16 +2669,17 @@ export function AdminDashboard({
                             `PRINT-4R-${o.orderCode}-300DPI.png`
                           )
                         }
-                        disabled={downloadingOrderId === o.id}
-                        className="whoops-btn whoops-btn-secondary whoops-btn-compact flex-1 py-2 text-xs inline-flex items-center justify-center gap-1 cursor-pointer"
+                        disabled={downloadingOrderId === o.id || waitingDoodle}
+                        title={waitingDoodle ? 'Selesaikan doodle dulu sebelum mencetak' : undefined}
+                        className="whoops-btn whoops-btn-secondary whoops-btn-compact flex-1 py-2 text-xs inline-flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50"
                       >
                         <Download className="w-3.5 h-3.5" aria-hidden="true" />
-                        <span>Ekspor 4R</span>
+                        <span>{waitingDoodle ? 'Tunggu Doodle' : 'Ekspor 4R'}</span>
                       </button>
                       <button
                         type="button"
                         onClick={() => void handleMarkPrinted(o)}
-                        disabled={o.printStatus === 'PRINTED'}
+                        disabled={o.printStatus === 'PRINTED' || waitingDoodle}
                         className="whoops-btn whoops-btn-primary whoops-btn-compact flex-1 py-2 text-xs inline-flex items-center justify-center gap-1 cursor-pointer"
                       >
                         <Printer className="w-3.5 h-3.5" aria-hidden="true" />
@@ -3374,59 +3700,22 @@ export function AdminDashboard({
           order={activeDoodleOrder}
           useCloud={adminUsingCloud}
           onClose={() => setActiveDoodleOrder(null)}
-          onSaved={async (finalPngDataUrl) => {
+          onSaved={(finalPngDataUrl) => {
             const targetOrder = activeDoodleOrder;
             setActiveDoodleOrder(null);
             showToast('Doodle berhasil digabung dan disimpan!');
-
-            const folderId =
-              targetOrder.gdriveFolderId || gdriveLinkMap[targetOrder.id]?.folderId;
-            if (effectiveGdriveConfig.webAppUrl) {
-              if (!folderId) {
-                await triggerUploadOrderToGdrive({
-                  ...targetOrder,
-                  doodleDone: true,
-                  finalChunks: Math.max(1, targetOrder.finalChunks),
-                });
-              } else {
-                try {
-                  const res = await uploadDoodleToGoogleDrive(
-                    effectiveGdriveConfig,
-                    targetOrder,
-                    folderId,
-                    finalPngDataUrl
-                  );
-                  const gdriveInfo: OrderGDriveLinkInfo = {
-                    folderId: res.folderId,
-                    folderUrl: res.folderUrl,
-                    fileCount: res.fileCount,
-                  };
-                  const nextMap = saveOrderGDriveLink(targetOrder.id, gdriveInfo);
-                  setGdriveLinkMap(nextMap);
-                  updateDemoOrder(targetOrder.id, {
-                    gdriveFolderId: res.folderId,
-                    gdriveFolderUrl: res.folderUrl,
-                    gdriveUploadedCount: res.fileCount,
-                  });
-                  if (adminUsingCloud) {
-                    try {
-                      await saveOrderGDriveMeta(targetOrder.id, gdriveInfo);
-                      await maybeAutoPurgeOrderCloudMedia(
-                        { ...targetOrder, doodleDone: true },
-                        gdriveInfo.folderUrl
-                      );
-                    } catch (metaErr) {
-                      console.warn('Cloud GDrive link sync skipped/failed:', metaErr);
-                    }
-                  }
-                  showToast('File Doodle ikut ditambahkan ke folder Google Drive!');
-                } catch (err) {
-                  const msg =
-                    err instanceof Error ? err.message : 'Gagal menambah file Doodle ke GDrive.';
-                  showToast(msg);
-                }
-              }
-            }
+            if (!effectiveGdriveConfig.webAppUrl) return;
+            delete driveRetryRef.current[targetOrder.id];
+            void runDriveJob(
+              {
+                ...targetOrder,
+                doodleDone: true,
+                finalChunks: Math.max(1, targetOrder.finalChunks),
+              },
+              { doodleDataUrl: finalPngDataUrl, silent: true }
+            )
+              .then(() => showToast(`File Doodle ${targetOrder.orderCode} masuk ke folder Google Drive!`))
+              .catch(() => {});
           }}
         />
       )}
@@ -3435,11 +3724,20 @@ export function AdminDashboard({
         <OrderQrModal
           order={activeQrOrder}
           gdriveConfig={effectiveGdriveConfig}
-          isUploadingGdrive={uploadingGdriveOrderId === activeQrOrder.id}
-          gdriveProgress={
-            uploadingGdriveOrderId === activeQrOrder.id ? gdriveUploadProgress : null
+          isUploadingGdrive={
+            driveJobs[activeQrOrder.id]?.status === 'uploading' ||
+            driveJobs[activeQrOrder.id]?.status === 'busy-elsewhere' ||
+            (!activeQrOrder.gdriveFolderUrl &&
+              Boolean(effectiveGdriveConfig.webAppUrl) &&
+              !driveJobs[activeQrOrder.id] &&
+              !isOrderHdReady(activeQrOrder))
           }
-          gdriveError={gdriveUploadError}
+          gdriveProgress={driveJobs[activeQrOrder.id]?.progress || null}
+          gdriveError={
+            driveJobs[activeQrOrder.id]?.status === 'error'
+              ? driveJobs[activeQrOrder.id]?.error || null
+              : null
+          }
           gdriveWarning={gdriveUploadWarning}
           onUploadToGdrive={(ord) => void triggerUploadOrderToGdrive(ord, true)}
           onOpenGdriveSettings={() => {

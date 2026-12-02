@@ -58,7 +58,8 @@ export function DownloadPage({ orderId, onExitDownload }: DownloadPageProps) {
     }
 
     if (gdriveMeta?.folderUrl) {
-      setFullImageUrl(order.previewThumbUrl || null);
+      // HD files are in the Drive folder; the page only shows the small preview (labelled as such)
+      setFullImageUrl(null);
       setLoadingImage(false);
       return;
     }
@@ -171,6 +172,11 @@ export function DownloadPage({ orderId, onExitDownload }: DownloadPageProps) {
                       />
                     ) : null}
                   </div>
+                  {!loadingImage && !fullImageUrl && order.previewThumbUrl && (
+                    <p className="text-[11px] text-[#61433B] -mt-3 mb-4">
+                      Gambar di atas hanya pratinjau kecil. File HD ada di tombol di bawah.
+                    </p>
+                  )}
 
                   {gdriveMeta?.folderUrl ? (
                     <a

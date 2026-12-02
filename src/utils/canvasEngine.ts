@@ -340,6 +340,37 @@ export async function fitCompositeDataUrlUnderLimit(
   }
 }
 
+/** Minimum pixel size accepted as a real 4R print file (the booth renders 1205x1795). */
+export const MIN_HD_4R_WIDTH = 1100;
+export const MIN_HD_4R_HEIGHT = 1600;
+
+export async function getDataUrlImageSize(
+  dataUrl: string
+): Promise<{ width: number; height: number } | null> {
+  if (!dataUrl) return null;
+  try {
+    const img = await loadImage(dataUrl);
+    const width = img.naturalWidth || img.width;
+    const height = img.naturalHeight || img.height;
+    if (!width || !height) return null;
+    return { width, height };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Hard safety net: true only when the image is a full-resolution 4R composite.
+ * Used before anything is saved as "4R-300DPI", uploaded to Google Drive, or used as a doodle base,
+ * so the 260px preview thumbnail can never end up as a customer/print file again.
+ */
+export async function isFullResolution4R(dataUrl: string | null | undefined): Promise<boolean> {
+  if (!dataUrl) return false;
+  const size = await getDataUrlImageSize(dataUrl);
+  if (!size) return false;
+  return size.width >= MIN_HD_4R_WIDTH && size.height >= MIN_HD_4R_HEIGHT;
+}
+
 export function createThumbnailFromCanvas(sourceCanvas: HTMLCanvasElement): string {
   const thumb = document.createElement('canvas');
   thumb.width = 260;
@@ -458,6 +489,13 @@ export async function compositeDoodleOntoOriginal(
   ctx.fillRect(0, 0, canvas.width, canvas.height);
 
   const baseImg = await loadImage(originalDataUrl);
+  const baseW = baseImg.naturalWidth || baseImg.width;
+  const baseH = baseImg.naturalHeight || baseImg.height;
+  if (baseW < MIN_HD_4R_WIDTH || baseH < MIN_HD_4R_HEIGHT) {
+    throw new Error(
+      `Foto dasar doodle bukan file HD (${baseW}x${baseH}px). Doodle dibatalkan agar hasil tidak buram.`
+    );
+  }
   ctx.drawImage(baseImg, 0, 0, canvas.width, canvas.height);
 
   if (uploadedFullOrOverlayUrl) {
@@ -494,6 +532,8 @@ export async function fitJpegDataUrlUnderLimit(
   try {
     const img = await loadImage(dataUrl);
     const steps: { maxDim: number; qualities: number[] }[] = [
+      // Try full camera resolution first so raw poses in Google Drive stay sharp
+      { maxDim: 4096, qualities: [0.88, 0.82] },
       { maxDim: 1280, qualities: [0.85, 0.76, 0.68] },
       { maxDim: 960, qualities: [0.8, 0.7, 0.6] },
       { maxDim: 760, qualities: [0.68, 0.56] },
