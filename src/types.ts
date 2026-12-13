@@ -116,6 +116,35 @@ export interface PhotoFrame {
   updatedAt?: unknown;
 }
 
+/** A sticker in the admin catalog (stored as a marked document in the `frames` collection). */
+export interface Sticker {
+  id: string;
+  name: string;
+  category: string;
+  /** PNG/WebP data URL with transparency. */
+  imageData: string;
+  active: boolean;
+  sortOrder: number;
+  updatedAt?: unknown;
+}
+
+/** One sticker the guest placed on the 4R canvas. All positions are fractions of the 4R canvas. */
+export interface PlacedSticker {
+  uid: string;
+  stickerId: string;
+  src: string;
+  /** Center X as a fraction of the canvas width (0..1). */
+  x: number;
+  /** Center Y as a fraction of the canvas height (0..1). */
+  y: number;
+  /** Sticker width as a fraction of the canvas width. */
+  width: number;
+  /** Natural height / width of the sticker image. */
+  aspect: number;
+  /** Rotation in degrees (clockwise). */
+  rotation: number;
+}
+
 export type PaymentStatus = 'PENDING_VERIFICATION' | 'VERIFIED' | 'REJECTED';
 export type PrintStatus = 'NOT_APPLICABLE' | 'QUEUED' | 'PRINTED';
 export type WorkflowStatus =
@@ -164,7 +193,7 @@ export interface GoogleDriveConfig {
 }
 
 export type AppMode = 'booth' | 'admin';
-export type AdminTab = 'orders' | 'doodle' | 'print' | 'packages' | 'frames';
+export type AdminTab = 'orders' | 'doodle' | 'print' | 'packages' | 'frames' | 'stickers';
 export type BoothStep =
   | 'welcome'
   | 'service'

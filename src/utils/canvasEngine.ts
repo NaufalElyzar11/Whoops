@@ -5,6 +5,7 @@ import {
   type CapturedPhoto,
   type FilterType,
   type PhotoFrame,
+  type PlacedSticker,
   type SlotAssignment,
 } from '../types';
 import { getFrameLayerOrder, getFrameSlots } from './frameLayouts';
@@ -381,10 +382,41 @@ export function createThumbnailFromCanvas(sourceCanvas: HTMLCanvasElement): stri
   return thumb.toDataURL('image/jpeg', 0.68);
 }
 
+/** Draws the guest's stickers on top of everything, using the same fractions as the editor preview. */
+async function drawPlacedStickers(
+  ctx: CanvasRenderingContext2D,
+  canvasW: number,
+  canvasH: number,
+  stickers: PlacedSticker[]
+) {
+  for (const st of stickers) {
+    if (!st?.src) continue;
+    try {
+      const img = await loadImage(st.src);
+      const natW = img.naturalWidth || img.width;
+      const natH = img.naturalHeight || img.height;
+      const aspect = natW > 0 && natH > 0 ? natH / natW : st.aspect || 1;
+      const w = st.width * canvasW;
+      const h = w * aspect;
+      ctx.save();
+      ctx.filter = 'none';
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.translate(st.x * canvasW, st.y * canvasH);
+      ctx.rotate(((Number(st.rotation) || 0) * Math.PI) / 180);
+      ctx.drawImage(img, -w / 2, -h / 2, w, h);
+      ctx.restore();
+    } catch (err) {
+      console.warn('Sticker could not be drawn into the 4R composite:', err);
+    }
+  }
+}
+
 export async function buildComposite4R(
   photos: CapturedPhoto[],
   assignments: SlotAssignment[],
-  frame: PhotoFrame
+  frame: PhotoFrame,
+  stickers: PlacedSticker[] = []
 ): Promise<{ fullPngDataUrl: string; previewThumbUrl: string }> {
   const canvas = document.createElement('canvas');
   canvas.width = CANVAS_4R_WIDTH;
@@ -467,6 +499,10 @@ export async function buildComposite4R(
 
   if (!isPhotosOnTop) {
     await drawFrameArtwork();
+  }
+
+  if (stickers.length > 0) {
+    await drawPlacedStickers(ctx, canvas.width, canvas.height, stickers);
   }
 
   const fullPngDataUrl = encodeComposite4RHighRes(canvas);

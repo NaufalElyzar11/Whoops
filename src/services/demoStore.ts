@@ -10,13 +10,17 @@ import type {
   PhotoboothOrder,
   RawPhotoPayload,
   ServicePackage,
+  Sticker,
   StoreSettings,
 } from '../types';
+import { sortStickers } from '../utils/stickers';
 
 export interface DemoStoreState {
   settings: StoreSettings;
   packages: ServicePackage[];
   frames: PhotoFrame[];
+  /** Local-demo sticker catalog (cloud stickers live in Firestore `frames`). */
+  stickers: Sticker[];
   orders: PhotoboothOrder[];
   hasCustomCatalog: boolean;
 }
@@ -47,6 +51,7 @@ function getInitialDemoState(): DemoStoreState {
     settings: { ...DEFAULT_STORE_SETTINGS },
     packages: DEFAULT_PACKAGES.map((p) => ({ ...p })),
     frames: DEFAULT_FRAMES.map((f) => decodeFrameFromFirestore({ ...f })),
+    stickers: [],
     orders: [],
     hasCustomCatalog: false,
   };
@@ -68,6 +73,7 @@ export function loadDemoState(): DemoStoreState {
       frames: hasCustomCatalog && Array.isArray(parsed.frames)
         ? parsed.frames.map((f) => decodeFrameFromFirestore(f))
         : DEFAULT_FRAMES.map((f) => decodeFrameFromFirestore(f)),
+      stickers: Array.isArray(parsed.stickers) ? sortStickers(parsed.stickers) : [],
       orders: Array.isArray(parsed.orders) ? parsed.orders : [],
       hasCustomCatalog,
     };
@@ -293,6 +299,23 @@ export function deleteDemoFrame(frameId: string): void {
     ...state,
     frames: state.frames.filter((f) => f.id !== frameId),
     hasCustomCatalog: true,
+  });
+}
+
+export function saveDemoSticker(sticker: Sticker): void {
+  const state = loadDemoState();
+  const exists = state.stickers.some((s) => s.id === sticker.id);
+  const next = exists
+    ? state.stickers.map((s) => (s.id === sticker.id ? sticker : s))
+    : [...state.stickers, sticker];
+  persistAndBroadcast({ ...state, stickers: sortStickers(next) });
+}
+
+export function deleteDemoSticker(stickerId: string): void {
+  const state = loadDemoState();
+  persistAndBroadcast({
+    ...state,
+    stickers: state.stickers.filter((s) => s.id !== stickerId),
   });
 }
 

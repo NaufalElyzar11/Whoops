@@ -45,6 +45,7 @@ import { activeFirebaseConfig, auth, googleProvider } from '../firebase';
 import {
   deleteDemoFrame,
   deleteDemoPackage,
+  deleteDemoSticker,
   getDemoOrderMedia,
   getGDriveConfig,
   getOrderGDriveLinkMap,
@@ -52,6 +53,7 @@ import {
   saveDemoFrame,
   saveDemoPackage,
   saveDemoSettings,
+  saveDemoSticker,
   saveGDriveConfig,
   saveOrderGDriveLink,
   updateDemoOrder,
@@ -62,6 +64,7 @@ import {
   DEFAULT_ORDERS_PAGE_SIZE,
   deleteFrame,
   deletePackage,
+  deleteSticker,
   fetchOrderGDriveMeta,
   fetchOrderGDrivePending,
   fetchOrderMediaWithRetry,
@@ -78,6 +81,7 @@ import {
   saveFrame,
   saveOrderGDriveMeta,
   savePackage,
+  saveSticker,
   saveStoreSettings,
   seedInitialCatalogIfEmpty,
   subscribeActiveOrders,
@@ -105,6 +109,7 @@ import type {
   PhotoboothOrder,
   RawPhotoPayload,
   ServicePackage,
+  Sticker,
   StoreSettings,
   VoucherCode,
   WorkflowStatus,
@@ -136,6 +141,7 @@ import { DoodleStudioModal } from './DoodleStudioModal';
 import { FramePreviewCanvas } from './FramePreviewCanvas';
 import { OrderQrModal } from './OrderQrModal';
 import { CanvaFramePanel } from './admin/CanvaFramePanel';
+import { StickerPanel } from './admin/StickerPanel';
 
 interface AdminDashboardProps {
   user: User | null;
@@ -149,6 +155,7 @@ interface AdminDashboardProps {
   packages: ServicePackage[];
   vouchers: VoucherCode[];
   frames: PhotoFrame[];
+  stickers: Sticker[];
   settings: StoreSettings;
   cloudGDriveConfig?: Pick<GoogleDriveConfig, 'webAppUrl' | 'rootFolderId'> | null;
 }
@@ -202,6 +209,7 @@ export function AdminDashboard({
   packages,
   vouchers,
   frames,
+  stickers,
   settings,
   cloudGDriveConfig = null,
 }: AdminDashboardProps) {
@@ -753,6 +761,23 @@ export function AdminDashboard({
     deleteDemoFrame(frameId);
     if (adminUsingCloud) {
       await deleteFrame(frameId);
+    }
+  };
+
+  // Cloud admin: stickers go to Firestore only (no heavy local copy). Demo admin: this device only.
+  const persistSticker = async (sticker: Sticker) => {
+    if (adminUsingCloud) {
+      await saveSticker(sticker);
+    } else {
+      saveDemoSticker(sticker);
+    }
+  };
+
+  const persistDeleteSticker = async (stickerId: string) => {
+    if (adminUsingCloud) {
+      await deleteSticker(stickerId);
+    } else {
+      deleteDemoSticker(stickerId);
     }
   };
 
@@ -1889,6 +1914,7 @@ export function AdminDashboard({
     { id: 'print', label: 'Print Queue' },
     { id: 'packages', label: 'Harga, Paket & Voucher' },
     { id: 'frames', label: 'Frames' },
+    { id: 'stickers', label: stickers.length > 0 ? `Stiker (${stickers.length})` : 'Stiker' },
   ];
 
   return (
@@ -3693,6 +3719,17 @@ export function AdminDashboard({
             })}
           </div>
         </div>
+      )}
+
+      {/* TAB 6: STICKERS */}
+      {activeTab === 'stickers' && (
+        <StickerPanel
+          stickers={stickers}
+          adminUsingCloud={adminUsingCloud}
+          onSaveSticker={persistSticker}
+          onDeleteSticker={persistDeleteSticker}
+          onToast={showToast}
+        />
       )}
 
       {activeDoodleOrder && (

@@ -20,8 +20,10 @@ import {
   type GoogleDriveConfig,
   type PhotoFrame,
   type PhotoboothOrder,
+  type PlacedSticker,
   type ServicePackage,
   type SlotAssignment,
+  type Sticker,
   type StoreSettings,
   type VoucherCode,
 } from '../types';
@@ -54,6 +56,7 @@ interface BoothFlowProps {
   packages: ServicePackage[];
   vouchers: VoucherCode[];
   frames: PhotoFrame[];
+  stickers: Sticker[];
   settings: StoreSettings;
   catalogSynced: boolean;
   preferDemoCatalog: boolean;
@@ -116,6 +119,7 @@ export function BoothFlow({
   packages,
   vouchers,
   frames,
+  stickers,
   settings,
   catalogSynced,
   preferDemoCatalog,
@@ -135,6 +139,7 @@ export function BoothFlow({
   const [assignments, setAssignments] = useState<SlotAssignment[]>(createInitialAssignments);
   const [selectedTrayPhotoId, setSelectedTrayPhotoId] = useState<string | null>(null);
   const [selectedSlotIndex, setSelectedSlotIndex] = useState<number>(0);
+  const [placedStickers, setPlacedStickers] = useState<PlacedSticker[]>([]);
 
   const [mirrorPreview, setMirrorPreview] = useState(true);
   const [saveMirrored, setSaveMirrored] = useState(true);
@@ -225,6 +230,7 @@ export function BoothFlow({
 
   const activePkgs = packages.filter((p) => p.isActive);
   const activeFrames = frames.filter((f) => f.active);
+  const activeStickers = stickers.filter((st) => st.active && st.imageData);
   const selectedPkg =
     packages.find((p) => p.id === selectedPkgId) || activePkgs[0] || null;
   const selectedFrame = frames.find((f) => f.id === selectedFrameId) || null;
@@ -501,6 +507,7 @@ export function BoothFlow({
     setAssignments(createInitialAssignments());
     setSelectedTrayPhotoId(null);
     setSelectedSlotIndex(0);
+    setPlacedStickers([]);
     setWantsPrintOpt(false);
     setDoodleNotes('');
     setAppliedVoucherCode(null);
@@ -734,7 +741,8 @@ export function BoothFlow({
       const { fullPngDataUrl, previewThumbUrl: thumb } = await buildComposite4R(
         photos,
         customAssignments || assignments,
-        targetFrame
+        targetFrame,
+        placedStickers
       );
       setFinalCompositePng(fullPngDataUrl);
       setPreviewThumbUrl(thumb);
@@ -1051,6 +1059,9 @@ export function BoothFlow({
             setStep('camera');
           }}
           onGoFinalPreview={() => renderCompositeAndPreview()}
+          stickers={activeStickers}
+          placedStickers={placedStickers}
+          setPlacedStickers={setPlacedStickers}
         />
       );
     }

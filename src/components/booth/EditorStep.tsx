@@ -1,23 +1,42 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import {
   Camera,
   Check,
+  CopyPlus,
   FlipHorizontal,
   Layers,
   Plus,
   RotateCcw,
+  Sticker as StickerIcon,
   Trash2,
 } from 'lucide-react';
 import {
+  CANVAS_4R_HEIGHT,
+  CANVAS_4R_WIDTH,
   FILTER_NAMES,
   type CapturedPhoto,
   type FilterType,
   type PhotoFrame,
+  type PlacedSticker,
   type SlotAssignment,
+  type Sticker,
 } from '../../types';
 import { getCssFilter } from '../../utils/canvasEngine';
+import {
+  clampStickerCenter,
+  clampStickerWidth,
+  createPlacedSticker,
+  getStickerAspect,
+  getStickerCategories,
+  newPlacedStickerUid,
+  normalizeRotation,
+  normalizeStickerCategory,
+  STICKER_MAX_WIDTH,
+  STICKER_MIN_WIDTH,
+} from '../../utils/stickers';
 import { FramePreviewCanvas } from '../FramePreviewCanvas';
+import { StickerLayer } from './StickerLayer';
 
 interface EditorStepProps {
   selectedFrame: PhotoFrame;
@@ -39,7 +58,13 @@ interface EditorStepProps {
   onAddMorePhotos: () => void;
   onRetakeSlotPhoto: (photoId: string, slotIndex: number) => void;
   onGoFinalPreview: () => void;
+  /** Active stickers from the admin catalog. */
+  stickers: Sticker[];
+  placedStickers: PlacedSticker[];
+  setPlacedStickers: React.Dispatch<React.SetStateAction<PlacedSticker[]>>;
 }
+
+const ALL_STICKER_CATEGORIES = '__all__';
 
 type DragState =
   | { kind: 'tray'; photoId: string; previewUrl: string; x: number; y: number }
@@ -65,6 +90,9 @@ export function EditorStep({
   onAddMorePhotos,
   onRetakeSlotPhoto,
   onGoFinalPreview,
+  stickers,
+  placedStickers,
+  setPlacedStickers,
 }: EditorStepProps) {
   const slotCount = Math.max(1, assignments.length);
   const safeSlotIndex = Math.min(selectedSlotIndex, slotCount - 1);
@@ -91,6 +119,99 @@ export function EditorStep({
   } | null>(null);
 
   const suppressClickRef = useRef(false);
+
+  // ---------- Stickers ----------
+  const [selectedStickerUid, setSelectedStickerUid] = useState<string | null>(null);
+  const [stickerCategory, setStickerCategory] = useState<string>(ALL_STICKER_CATEGORIES);
+  const [addingStickerId, setAddingStickerId] = useState<string | null>(null);
+  const stickerCategories = useMemo(() => getStickerCategories(stickers), [stickers]);
+  const visibleStickers =
+    stickerCategory === ALL_STICKER_CATEGORIES
+      ? stickers
+      : stickers.filter(
+          (s) =>
+            normalizeStickerCategory(s.category).toLowerCase() === stickerCategory.toLowerCase()
+        );
+  const selectedSticker = selectedStickerUid
+    ? placedStickers.find((s) => s.uid === selectedStickerUid) || null
+    : null;
+
+  useEffect(() => {
+    if (
+      stickerCategory !== ALL_STICKER_CATEGORIES &&
+      !stickerCategories.some((c) => c.toLowerCase() === stickerCategory.toLowerCase())
+    ) {
+      setStickerCategory(ALL_STICKER_CATEGORIES);
+    }
+  }, [stickerCategories, stickerCategory]);
+
+  useEffect(() => {
+    if (selectedStickerUid && !placedStickers.some((s) => s.uid === selectedStickerUid)) {
+      setSelectedStickerUid(null);
+    }
+  }, [placedStickers, selectedStickerUid]);
+
+  // Tap anywhere outside a sticker (or the sticker panel) to deselect it.
+  useEffect(() => {
+    if (!selectedStickerUid) return;
+    const onDown = (e: PointerEvent) => {
+      const target = e.target as Element | null;
+      if (target?.closest?.('[data-sticker-keep]')) return;
+      setSelectedStickerUid(null);
+    };
+    window.addEventListener('pointerdown', onDown);
+    return () => window.removeEventListener('pointerdown', onDown);
+  }, [selectedStickerUid]);
+
+  const handleAddSticker = async (sticker: Sticker) => {
+    if (addingStickerId) return;
+    setAddingStickerId(sticker.id);
+    try {
+      const aspect = await getStickerAspect(sticker.imageData);
+      const placed = createPlacedSticker(
+        sticker,
+        aspect,
+        placedStickers.length,
+        CANVAS_4R_WIDTH / CANVAS_4R_HEIGHT
+      );
+      setPlacedStickers((prev) => [...prev, placed]);
+      setSelectedStickerUid(placed.uid);
+    } finally {
+      setAddingStickerId(null);
+    }
+  };
+
+  const updateSticker = (uid: string, patch: Partial<PlacedSticker>, bringToFront = false) => {
+    setPlacedStickers((prev) => {
+      const idx = prev.findIndex((s) => s.uid === uid);
+      if (idx < 0) return prev;
+      const merged = { ...prev[idx], ...patch };
+      if (!bringToFront) {
+        const next = [...prev];
+        next[idx] = merged;
+        return next;
+      }
+      return [...prev.slice(0, idx), ...prev.slice(idx + 1), merged];
+    });
+  };
+
+  const removeSticker = (uid: string) => {
+    setPlacedStickers((prev) => prev.filter((s) => s.uid !== uid));
+    setSelectedStickerUid((cur) => (cur === uid ? null : cur));
+  };
+
+  const duplicateSticker = (uid: string) => {
+    const src = placedStickers.find((s) => s.uid === uid);
+    if (!src) return;
+    const copy: PlacedSticker = {
+      ...src,
+      uid: newPlacedStickerUid(),
+      x: clampStickerCenter(src.x + 0.06),
+      y: clampStickerCenter(src.y + 0.04),
+    };
+    setPlacedStickers((prev) => [...prev, copy]);
+    setSelectedStickerUid(copy.uid);
+  };
 
   useEffect(() => {
     const handleWindowPointerMove = (e: PointerEvent) => {
@@ -236,6 +357,17 @@ export function EditorStep({
               fitContainer
               selectedSlotIndex={safeSlotIndex}
               dragOverSlotIndex={dragOverSlot}
+              overlay={
+                placedStickers.length > 0 ? (
+                  <StickerLayer
+                    stickers={placedStickers}
+                    selectedUid={selectedStickerUid}
+                    onSelect={setSelectedStickerUid}
+                    onCommit={updateSticker}
+                    onRemove={removeSticker}
+                  />
+                ) : null
+              }
               onSlotClick={(idx) => {
                 if (suppressClickRef.current) return;
                 onClickSlot(idx);
@@ -295,7 +427,16 @@ export function EditorStep({
           </div>
 
           <p className="shrink-0 text-[11px] text-[#61433B] pt-2 text-center leading-snug">
-            Ketuk foto di kanan lalu ketuk slot, atau <b>tahan &amp; seret</b> ke slot untuk isi/tukar.
+            {placedStickers.length > 0 ? (
+              <>
+                <b>Seret stiker</b> untuk pindah posisi, tarik bulatan pojok kanan bawah untuk ubah
+                ukuran &amp; putar.
+              </>
+            ) : (
+              <>
+                Ketuk foto di kanan lalu ketuk slot, atau <b>tahan &amp; seret</b> ke slot untuk isi/tukar.
+              </>
+            )}
           </p>
         </div>
       </div>
@@ -534,6 +675,167 @@ export function EditorStep({
               </>
             )}
           </div>
+
+          {/* Stickers */}
+          {stickers.length > 0 && (
+            <div className="whoops-card p-4" data-sticker-keep>
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                <div>
+                  <h2 className="font-display font-bold text-base sm:text-lg text-[#3A231E] inline-flex items-center gap-1.5">
+                    <StickerIcon className="w-4.5 h-4.5" aria-hidden="true" />
+                    3. Tambah Stiker
+                  </h2>
+                  <p className="text-xs text-[#61433B]">
+                    Ketuk stiker untuk menempel di frame (boleh sebanyak apa pun). Seret stiker di
+                    preview kiri untuk atur posisinya.
+                  </p>
+                </div>
+                {placedStickers.length > 0 && (
+                  <div className="flex items-center gap-1.5">
+                    <span className="px-2 py-0.5 rounded-lg bg-[#F3D2DB] border border-[#3A231E] text-[11px] font-display font-bold text-[#6D1D3A] tabular-nums">
+                      {placedStickers.length} terpasang
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPlacedStickers([]);
+                        setSelectedStickerUid(null);
+                      }}
+                      className="whoops-btn whoops-btn-ghost whoops-btn-compact px-2.5 py-1.5 text-xs text-[#6D1D3A] inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Hapus Semua</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {stickerCategories.length > 1 && (
+                <div className="flex gap-1.5 overflow-x-auto whoops-scroll pb-2 mb-1" role="tablist">
+                  {[ALL_STICKER_CATEGORIES, ...stickerCategories].map((cat) => {
+                    const active = stickerCategory.toLowerCase() === cat.toLowerCase();
+                    return (
+                      <button
+                        key={cat}
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        onClick={() => setStickerCategory(cat)}
+                        className={`shrink-0 px-3 py-1.5 rounded-full border-2 text-xs font-display font-semibold cursor-pointer transition-colors ${
+                          active
+                            ? 'bg-[#6D1D3A] text-[#FDF7EE] border-[#3A231E]'
+                            : 'bg-[#FDF7EE] text-[#3A231E] border-[#3A231E]/40 hover:bg-[#EFE2CE]'
+                        }`}
+                      >
+                        {cat === ALL_STICKER_CATEGORIES ? 'Semua' : cat}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              <div className="grid grid-cols-4 sm:grid-cols-5 lg:grid-cols-6 gap-2">
+                {visibleStickers.map((st) => {
+                  const usedCount = placedStickers.filter((p) => p.stickerId === st.id).length;
+                  return (
+                    <motion.button
+                      key={st.id}
+                      type="button"
+                      whileTap={{ scale: 0.92 }}
+                      disabled={addingStickerId !== null}
+                      onClick={() => void handleAddSticker(st)}
+                      aria-label={`Tambah stiker ${st.name}`}
+                      title={st.name}
+                      className="relative aspect-square rounded-xl border-2 border-[#3A231E]/70 whoops-sticker-bg p-1.5 cursor-pointer hover:-translate-y-0.5 transition-transform disabled:cursor-wait"
+                    >
+                      <img
+                        src={st.imageData}
+                        alt=""
+                        draggable={false}
+                        loading="lazy"
+                        className="w-full h-full object-contain pointer-events-none select-none"
+                      />
+                      {usedCount > 0 && (
+                        <span className="absolute -top-1.5 -right-1.5 min-w-5 h-5 px-1 rounded-full bg-[#6D1D3A] text-[#FDF7EE] border border-[#FDF7EE] text-[10px] font-display font-bold flex items-center justify-center tabular-nums">
+                          {usedCount}
+                        </span>
+                      )}
+                    </motion.button>
+                  );
+                })}
+              </div>
+
+              {selectedSticker && (
+                <div className="mt-3.5 bg-[#EFE2CE] border-2 border-[#3A231E]/40 rounded-xl px-3.5 py-3 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-display font-bold text-[#3A231E]">
+                      Stiker terpilih
+                    </span>
+                    <div className="flex gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => duplicateSticker(selectedSticker.uid)}
+                        className="whoops-btn whoops-btn-ghost whoops-btn-compact px-2.5 py-1 text-xs inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <CopyPlus className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Duplikat</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => removeSticker(selectedSticker.uid)}
+                        className="whoops-btn whoops-btn-ghost whoops-btn-compact px-2.5 py-1 text-xs text-[#6D1D3A] inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Hapus</span>
+                      </button>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <div className="flex justify-between text-xs font-display font-semibold mb-1 tabular-nums">
+                        <label htmlFor="sticker-size-range">Ukuran</label>
+                        <span>{Math.round(selectedSticker.width * 100)}%</span>
+                      </div>
+                      <input
+                        id="sticker-size-range"
+                        type="range"
+                        min={Math.round(STICKER_MIN_WIDTH * 100)}
+                        max={Math.round(STICKER_MAX_WIDTH * 100)}
+                        step={1}
+                        value={Math.round(selectedSticker.width * 100)}
+                        onChange={(e) =>
+                          updateSticker(selectedSticker.uid, {
+                            width: clampStickerWidth(Number(e.target.value) / 100),
+                          })
+                        }
+                        className="w-full accent-[#6D1D3A] h-6 cursor-pointer"
+                      />
+                    </div>
+                    <div>
+                      <div className="flex justify-between text-xs font-display font-semibold mb-1 tabular-nums">
+                        <label htmlFor="sticker-rotate-range">Putar</label>
+                        <span>{Math.round(selectedSticker.rotation)}°</span>
+                      </div>
+                      <input
+                        id="sticker-rotate-range"
+                        type="range"
+                        min={-180}
+                        max={180}
+                        step={1}
+                        value={Math.round(selectedSticker.rotation)}
+                        onChange={(e) =>
+                          updateSticker(selectedSticker.uid, {
+                            rotation: normalizeRotation(Number(e.target.value)),
+                          })
+                        }
+                        className="w-full accent-[#6D1D3A] h-6 cursor-pointer"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Pinned Bottom Action Bar inside Right Column */}

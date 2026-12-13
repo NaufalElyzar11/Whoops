@@ -52,6 +52,14 @@ npm run preview
 4. `firestore.rules` **tidak perlu** diubah.
 5. Di iPad booth dan laptop kasir: buka ulang halaman (hard refresh) supaya versi baru termuat.
 
+## Fitur Stiker (Desember 2026)
+
+- **Booth:** di langkah *Edit & Susun Foto* ada bagian **3. Tambah Stiker**. Pelanggan mengetuk stiker untuk menempelkannya di frame (tanpa batas jumlah), menyeret stiker untuk mengatur posisi, menarik bulatan di pojok kanan bawah untuk ubah ukuran & putar, atau memakai slider Ukuran/Putar. Stiker ikut tercetak di file 4R (1205 x 1795 px) karena digambar langsung ke hasil akhir.
+- **Admin:** tab **Stiker** untuk tambah (bisa banyak file sekaligus), edit nama/kategori/urutan/gambar, aktif/nonaktifkan, dan hapus stiker. Tombol **Tambah Stiker Bawaan** menambahkan 10 stiker contoh bergaya WHOOPS!.
+- Gambar stiker otomatis dirapikan (pinggiran transparan dipotong) dan diperkecil maks. 600 px agar ringan dimuat iPad.
+- Stiker disimpan sebagai dokumen bertanda khusus di koleksi `frames` (`bg = "STICKER"`, `category = "STIKER:<kategori>"`), sehingga **`firestore.rules` tidak perlu diubah**.
+- **Penting:** deploy versi ini dan hard refresh semua iPad booth SEBELUM menambah stiker pertama. Booth versi lama belum mengenali stiker dan akan menampilkannya sebagai frame.
+
 ## Checklist Uji Coba Sebelum Buka Event
 
 1. **Uji satu pesanan biasa (PHOTO ONLY):** foto -> kirim ke kasir. Di kasir tunggu tanda hijau **Foto HD lengkap** dan chip **GDrive** muncul -> Verifikasi -> scan QR dengan HP -> pastikan file `...-4R-300DPI.jpg` di Drive berukuran **1205 x 1795 px** dan semua `Pose-xx.jpg` ada, tidak ada file dobel.

@@ -28,6 +28,7 @@ import type {
   PhotoboothOrder,
   RawPhotoPayload,
   ServicePackage,
+  Sticker,
   StoreSettings,
   WorkflowStatus,
 } from '../types';
@@ -44,6 +45,7 @@ import {
   GDRIVE_CONFIG_PKG_ID,
   gdriveConfigToPackage,
 } from '../utils/gdriveConfigSync';
+import { stickerToFrameFields } from '../utils/stickers';
 import type { OrderGDriveLinkInfo } from './demoStore';
 
 export function subscribeStoreSettings(
@@ -1130,6 +1132,32 @@ export async function deleteFrame(frameId: string): Promise<void> {
   const path = `frames/${frameId}`;
   try {
     await deleteDoc(doc(db, 'frames', frameId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+// Stickers live in the `frames` collection as marked docs (see utils/stickers.ts) so the current
+// firestore.rules (isValidFrame) already allow admin CRUD and booth reads without a redeploy.
+export async function saveSticker(sticker: Sticker): Promise<void> {
+  const path = `frames/${sticker.id}`;
+  if (!sticker.imageData) {
+    throw new Error('Gambar stiker kosong.');
+  }
+  try {
+    await setDoc(doc(db, 'frames', sticker.id), {
+      ...stickerToFrameFields(sticker),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function deleteSticker(stickerId: string): Promise<void> {
+  const path = `frames/${stickerId}`;
+  try {
+    await deleteDoc(doc(db, 'frames', stickerId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }

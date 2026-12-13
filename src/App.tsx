@@ -26,6 +26,7 @@ import type {
   BoothStep,
   PhotoFrame,
   ServicePackage,
+  Sticker,
   StoreSettings,
 } from './types';
 import {
@@ -33,6 +34,7 @@ import {
   packageToGDriveConfig,
 } from './utils/gdriveConfigSync';
 import { isVoucherPackage, packageToVoucher } from './utils/voucher';
+import { frameDocToSticker, isStickerFrameDoc, sortStickers } from './utils/stickers';
 
 const SESSION_DURATION_SECONDS = 360; // 6 minutes per booth session
 
@@ -130,6 +132,7 @@ export default function App() {
   const [cloudSettings, setCloudSettings] = useState<StoreSettings>(DEFAULT_STORE_SETTINGS);
   const [cloudPackages, setCloudPackages] = useState<ServicePackage[]>([]);
   const [cloudFrames, setCloudFrames] = useState<PhotoFrame[]>([]);
+  const [cloudStickers, setCloudStickers] = useState<Sticker[]>([]);
   const [packagesSynced, setPackagesSynced] = useState(false);
   const [framesSynced, setFramesSynced] = useState(false);
 
@@ -160,8 +163,10 @@ export default function App() {
       setPackagesSynced(exists);
     });
 
-    const unsubFrames = subscribeFrames((frs, exists) => {
-      setCloudFrames(frs);
+    const unsubFrames = subscribeFrames((docs, exists) => {
+      // Stickers share the `frames` collection (marked docs); split them out here.
+      setCloudFrames(docs.filter((d) => !isStickerFrameDoc(d)));
+      setCloudStickers(sortStickers(docs.filter(isStickerFrameDoc).map(frameDocToSticker)));
       setFramesSynced(exists);
     });
 
@@ -267,6 +272,10 @@ export default function App() {
     : framesSynced
       ? cloudFrames
       : demoState.frames;
+  // Booth: same source rule as frames. Admin: cloud when signed in, otherwise this device's demo list.
+  const boothStickers =
+    preferDemoCatalog || !framesSynced ? demoState.stickers : cloudStickers;
+  const adminStickers = adminUsingCloud ? cloudStickers : demoState.stickers;
 
   const navigateToBooth = useCallback(() => {
     try {
@@ -395,6 +404,7 @@ export default function App() {
               packages={packages}
               vouchers={vouchers}
               frames={frames}
+              stickers={boothStickers}
               settings={settings}
               catalogSynced={catalogSynced}
               preferDemoCatalog={preferDemoCatalog}
@@ -421,6 +431,7 @@ export default function App() {
               packages={packages}
               vouchers={vouchers}
               frames={frames}
+              stickers={adminStickers}
               settings={settings}
               cloudGDriveConfig={cloudGDriveConfig}
             />

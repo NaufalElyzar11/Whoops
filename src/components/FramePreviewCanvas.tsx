@@ -11,6 +11,8 @@ interface FramePreviewCanvasProps {
   onSlotDrop?: (slotIndex: number, e: React.DragEvent<HTMLDivElement>) => void;
   selectedSlotIndex?: number | null;
   dragOverSlotIndex?: number | null;
+  /** Rendered above photos and frame artwork (e.g. the guest's stickers), clipped to the paper. */
+  overlay?: ReactNode;
 }
 
 export function FramePreviewCanvas({
@@ -22,6 +24,7 @@ export function FramePreviewCanvas({
   onSlotDrop,
   selectedSlotIndex = null,
   dragOverSlotIndex = null,
+  overlay,
 }: FramePreviewCanvasProps) {
   const maskId = `cutout-preview-${frame.id.replace(/[^a-zA-Z0-9_-]/g, '')}`;
   const slots = getFrameSlots(frame);
@@ -171,6 +174,8 @@ export function FramePreviewCanvas({
           </text>
         </svg>
       )}
+
+      {overlay}
     </div>
   );
 
